@@ -16,16 +16,20 @@ public sealed class PresetStore
     };
 
     private readonly string _baseDir;
+    private readonly string _dataDir;
     private readonly string _configPath;
     private readonly string _userPresetsPath;
     private readonly string _defaultPresetsPath;
 
+    public string DataDirectory => _dataDir;
+
     public PresetStore(string? baseDir = null)
     {
         _baseDir = baseDir ?? AppContext.BaseDirectory;
-        Directory.CreateDirectory(Path.Combine(_baseDir, "Data"));
-        _configPath = Path.Combine(_baseDir, "Data", "config.json");
-        _userPresetsPath = Path.Combine(_baseDir, "Data", "user_presets.json");
+        _dataDir = Path.Combine(_baseDir, "Data");
+        Directory.CreateDirectory(_dataDir);
+        _configPath = Path.Combine(_dataDir, "config.json");
+        _userPresetsPath = Path.Combine(_dataDir, "user_presets.json");
         _defaultPresetsPath = Path.Combine(_baseDir, "Presets", "default_presets.json");
     }
 
@@ -83,7 +87,7 @@ public sealed class PresetStore
     {
         var userOnly = allPresets.Where(p => !p.IsBuiltIn).ToList();
         var json = JsonSerializer.Serialize(userOnly, JsonOpts);
-        File.WriteAllText(_userPresetsPath, json);
+        WriteAtomic(_userPresetsPath, json);
     }
 
     public AppConfig LoadConfig()
@@ -96,6 +100,7 @@ public sealed class PresetStore
                 var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOpts);
                 if (cfg != null)
                 {
+                    if (cfg.LastSessionProfile != null) NormalizeProfile(cfg.LastSessionProfile);
                     EnsureHotkeyActions(cfg);
                     return cfg;
                 }
@@ -108,7 +113,24 @@ public sealed class PresetStore
     public void SaveConfig(AppConfig config)
     {
         var json = JsonSerializer.Serialize(config, JsonOpts);
-        File.WriteAllText(_configPath, json);
+        WriteAtomic(_configPath, json);
+    }
+
+    public AppConfig ResetAllToDefaults()
+    {
+        try { if (File.Exists(_configPath)) File.Delete(_configPath); } catch { }
+        try { if (File.Exists(_userPresetsPath)) File.Delete(_userPresetsPath); } catch { }
+        var fresh = new AppConfig();
+        SaveConfig(fresh);
+        return fresh;
+    }
+
+    private static void WriteAtomic(string targetPath, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        string tmp = targetPath + ".tmp";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, targetPath, overwrite: true);
     }
 
     public void ExportPreset(AudioProfile profile, string filePath)

@@ -60,7 +60,21 @@ public partial class MainWindow : Window
         _vm.InitializeHotkeys(hwnd);
         SyncTopPreset();
         _vm.RefreshRunningApps();
+        RestoreLastNavSection();
         _vm.RequestCurveRedraw();
+    }
+
+    private void RestoreLastNavSection()
+    {
+        switch (_vm.ActiveSection)
+        {
+            case "Equalizer": NavEq.IsChecked = true; break;
+            case "Spatial": NavSpatial.IsChecked = true; break;
+            case "Outputs": NavOutputs.IsChecked = true; break;
+            case "Profiles": NavProfiles.IsChecked = true; break;
+            case "Settings": NavSettings.IsChecked = true; break;
+            default: NavDashboard.IsChecked = true; break;
+        }
     }
 
     private void SyncTopPreset()
@@ -93,6 +107,7 @@ public partial class MainWindow : Window
 
         if (tag == "Profiles") _vm.RefreshRunningApps();
         if (tag is "Dashboard" or "Equalizer") _vm.RequestCurveRedraw();
+        if (IsLoaded) _vm.ActiveSection = tag;
     }
 
     private void OnGoEq(object sender, RoutedEventArgs e) => NavEq.IsChecked = true;
@@ -118,10 +133,39 @@ public partial class MainWindow : Window
 
     private void OnFlattenEqClick(object sender, RoutedEventArgs e) => _vm.FlattenEq();
     private void OnSyncPulseClick(object sender, RoutedEventArgs e) => _vm.TriggerSyncPulse();
+    private void OnToggleMuteAllClick(object sender, RoutedEventArgs e) => _vm.IsAllMuted = !_vm.IsAllMuted;
+    private void OnStepMasterVolumeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button btn && btn.Tag is string s && double.TryParse(s, out double delta))
+            _vm.StepMasterVolume(delta);
+    }
     private async void OnRunMicCalibrationClick(object sender, RoutedEventArgs e) => await _vm.RunAutoCalibrationAsync();
     private void OnRefreshDevicesClick(object sender, RoutedEventArgs e) => _vm.RefreshDevices();
     private void OnOpenVbCableClick(object sender, RoutedEventArgs e) => StartupService.OpenVbCableDownloadPage();
     private void OnRestartEngineClick(object sender, RoutedEventArgs e) => _vm.RestartEngine();
+    private void OnOpenDataFolderClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_vm.DataDirectoryPath) { UseShellExecute = true });
+        }
+        catch { }
+    }
+    private void OnResetAllDefaultsClick(object sender, RoutedEventArgs e)
+    {
+        var confirm = System.Windows.MessageBox.Show(
+            "Reset ALL WinAudio settings, EQ/DSP tweaks, custom presets, per-device sync delays, auto-profile rules, and global hotkeys back to factory defaults?\n\nThis cannot be undone.",
+            "Reset Everything to Defaults",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm == MessageBoxResult.Yes)
+        {
+            _vm.ResetEverythingToDefaults();
+            SyncTopPreset();
+            System.Windows.MessageBox.Show("All WinAudio settings and presets have been reset to factory defaults.", "Reset Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
     private void OnExitClick(object sender, RoutedEventArgs e) => ExitRequested?.Invoke();
 
     private void OnSavePresetClick(object sender, RoutedEventArgs e)

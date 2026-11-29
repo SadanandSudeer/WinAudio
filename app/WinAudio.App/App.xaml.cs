@@ -51,6 +51,7 @@ public partial class App : System.Windows.Application
             {
                 _tray?.UpdateState(
                     _viewModel.GlobalBypass,
+                    _viewModel.IsAllMuted,
                     _viewModel.MultiDeviceEnabled,
                     _viewModel.ActiveProfileName,
                     _viewModel.Devices,
@@ -61,6 +62,7 @@ public partial class App : System.Windows.Application
         _tray.OpenRequested += ShowMainWindow;
         _tray.LeftClicked += ToggleFlyout;
         _tray.BypassToggled += () => Dispatcher.Invoke(() => _viewModel.GlobalBypass = !_viewModel.GlobalBypass);
+        _tray.MuteAllToggled += () => Dispatcher.Invoke(() => _viewModel.IsAllMuted = !_viewModel.IsAllMuted);
         _tray.MultiDeviceToggled += () => Dispatcher.Invoke(() => _viewModel.MultiDeviceEnabled = !_viewModel.MultiDeviceEnabled);
         _tray.DeviceSelected += devId => Dispatcher.Invoke(() => _viewModel.SwitchDefaultDevice(devId));
         _tray.PresetSelected += presetId => Dispatcher.Invoke(() => _viewModel.SelectPreset(presetId));
@@ -70,6 +72,7 @@ public partial class App : System.Windows.Application
 
         _tray.UpdateState(
             _viewModel.GlobalBypass,
+            _viewModel.IsAllMuted,
             _viewModel.MultiDeviceEnabled,
             _viewModel.ActiveProfileName,
             _viewModel.Devices,

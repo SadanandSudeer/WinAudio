@@ -18,6 +18,11 @@ public sealed class DeviceViewModel : INotifyPropertyChanged
     private uint _underruns;
     private bool _isDirectLoopbackSource;
 
+    // Tracks actual Windows Core Audio endpoint volume/mute/balance for all-device Master Volume & Mute All
+    public float HardwareVolume { get; set; } = 0.5f;
+    public bool HardwareMuted { get; set; }
+    public float HardwareBalance { get; set; }
+
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public WaDeviceTransport Transport { get; set; }
@@ -162,4 +167,35 @@ public sealed class DeviceViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public static class MasterVolumeMath
+{
+    public static float ComputeAveragePercent(IReadOnlyList<float> volumes01)
+    {
+        if (volumes01.Count == 0) return 50f;
+        float sum = 0f;
+        for (int i = 0; i < volumes01.Count; i++) sum += Math.Clamp(volumes01[i], 0f, 1f);
+        return MathF.Round((sum / volumes01.Count) * 100f);
+    }
+
+    public static float[] ComputeUpdatedVolumes(IReadOnlyList<float> currentVolumes01, float oldMasterPercent, float newMasterPercent)
+    {
+        var result = new float[currentVolumes01.Count];
+        if (newMasterPercent <= 0.01f)
+        {
+            return result; // All 0.0f
+        }
+        if (newMasterPercent >= 99.99f)
+        {
+            Array.Fill(result, 1.0f);
+            return result;
+        }
+        float delta = (newMasterPercent - oldMasterPercent) / 100f;
+        for (int i = 0; i < currentVolumes01.Count; i++)
+        {
+            result[i] = Math.Clamp(currentVolumes01[i] + delta, 0f, 1f);
+        }
+        return result;
+    }
 }

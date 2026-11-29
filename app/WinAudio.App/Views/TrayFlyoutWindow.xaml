@@ -75,6 +75,43 @@
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
 
+            <!-- Master All-Devices Volume & Mute All -->
+            <Border Background="#1B2231" BorderBrush="#2D3950" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,6">
+                        <TextBlock Text="MASTER VOLUME (ALL DEVICES)" FontSize="10" FontWeight="SemiBold" Foreground="#94A3B8" VerticalAlignment="Center" />
+                        <Button DockPanel.Dock="Right" HorizontalAlignment="Right" Click="OnToggleMuteAllClick" Padding="8,3" FontSize="11">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsAllMuted}" Value="True">
+                                            <Setter Property="Background" Value="#4C1D24" />
+                                            <Setter Property="BorderBrush" Value="#F43F5E" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="{Binding MuteAllIcon}" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                <TextBlock Text="{Binding MuteAllLabel}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </DockPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="38" />
+                        </Grid.ColumnDefinitions>
+                        <Button Grid.Column="0" Content="−" Style="{StaticResource SecondaryButton}" Padding="7,1" FontWeight="Bold" Click="OnStepMasterVolumeClick" Tag="-5" />
+                        <Slider Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding MasterVolumePercent}" VerticalAlignment="Center" Margin="8,0" />
+                        <Button Grid.Column="2" Content="+" Style="{StaticResource SecondaryButton}" Padding="7,1" FontWeight="Bold" Click="OnStepMasterVolumeClick" Tag="5" />
+                        <TextBlock Grid.Column="3" Text="{Binding MasterVolumeText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
             <!-- Quick Sound Booster Slider -->
             <DockPanel Margin="0,0,0,2">
                 <TextBlock Text="CONTROLLED SOUND BOOSTER" FontSize="10" FontWeight="SemiBold" Foreground="#64748B" />

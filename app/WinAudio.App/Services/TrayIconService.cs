@@ -10,6 +10,7 @@ public sealed class TrayIconService : IDisposable
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _bypassItem;
+    private readonly ToolStripMenuItem _muteAllItem;
     private readonly ToolStripMenuItem _multiItem;
     private readonly ToolStripMenuItem _devicesSubMenu;
     private readonly ToolStripMenuItem _presetsSubMenu;
@@ -19,6 +20,7 @@ public sealed class TrayIconService : IDisposable
     public event Action? LeftClicked;
     public event Action? OpenRequested;
     public event Action? BypassToggled;
+    public event Action? MuteAllToggled;
     public event Action? MultiDeviceToggled;
     public event Action<string>? DeviceSelected;
     public event Action<string>? PresetSelected;
@@ -34,10 +36,12 @@ public sealed class TrayIconService : IDisposable
         _menu.Items.Add(new ToolStripSeparator());
 
         _bypassItem = new ToolStripMenuItem("Bypass Audio Processing", null, (_, _) => BypassToggled?.Invoke());
+        _muteAllItem = new ToolStripMenuItem("Mute All Devices", null, (_, _) => MuteAllToggled?.Invoke());
         _multiItem = new ToolStripMenuItem("Multi-Device Output", null, (_, _) => MultiDeviceToggled?.Invoke());
         _devicesSubMenu = new ToolStripMenuItem("Switch Output Device");
         _presetsSubMenu = new ToolStripMenuItem("Switch Preset");
 
+        _menu.Items.Add(_muteAllItem);
         _menu.Items.Add(_bypassItem);
         _menu.Items.Add(_multiItem);
         _menu.Items.Add(_devicesSubMenu);
@@ -61,14 +65,16 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.DoubleClick += (_, _) => OpenRequested?.Invoke();
     }
 
-    public void UpdateState(bool bypassed, bool multiEnabled, string activePresetName, IEnumerable<DeviceViewModel> devices, IEnumerable<AudioProfile> presets)
+    public void UpdateState(bool bypassed, bool allMuted, bool multiEnabled, string activePresetName, IEnumerable<DeviceViewModel> devices, IEnumerable<AudioProfile> presets)
     {
-        _notifyIcon.Icon = bypassed ? _bypassIcon : _activeIcon;
-        string tip = $"WinAudio • {(bypassed ? "Bypassed" : activePresetName)}";
+        _notifyIcon.Icon = (bypassed || allMuted) ? _bypassIcon : _activeIcon;
+        string stateTag = allMuted ? "Muted All" : (bypassed ? "Bypassed" : activePresetName);
+        string tip = $"WinAudio • {stateTag}";
         if (tip.Length > 63) tip = tip[..63];
         _notifyIcon.Text = tip;
 
         _bypassItem.Checked = bypassed;
+        _muteAllItem.Checked = allMuted;
         _multiItem.Checked = multiEnabled;
 
         _devicesSubMenu.DropDownItems.Clear();

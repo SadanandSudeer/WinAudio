@@ -32,22 +32,51 @@
 
                 <!-- Right Side Quick Controls -->
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <!-- CPU / Sample Rate Telemetry -->
-                    <Border Background="{StaticResource BgElevatedBrush}" CornerRadius="6" Padding="10,5" Margin="0,0,10,0">
-                        <TextBlock Text="{Binding CpuText}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                   <!-- CPU / Sample Rate Telemetry -->
+                    <Border Background="{StaticResource BgElevatedBrush}" CornerRadius="6" Padding="8,5" Margin="0,0,8,0">
+                        <TextBlock Text="{Binding CpuText}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
                     </Border>
-
-                    <!-- Active Output Pill -->
-                    <Border Background="{StaticResource BgElevatedBrush}" CornerRadius="6" Padding="10,5" Margin="0,0,10,0" MaxWidth="220">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE7F5;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="#10B981" VerticalAlignment="Center" Margin="0,0,6,0" />
-                            <TextBlock Text="{Binding ActiveOutputSummary}" FontSize="11.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    
+                    <!-- Master All-Devices Volume & Mute All -->
+                    <Border Background="{StaticResource BgElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Padding="6,3" Margin="0,0,10,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Click="OnToggleMuteAllClick" Padding="7,4" Margin="0,0,6,0" ToolTip="Mute / Unmute ALL connected audio devices">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsAllMuted}" Value="True">
+                                                <Setter Property="Background" Value="#4C1D24" />
+                                                <Setter Property="BorderBrush" Value="#F43F5E" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding MuteAllIcon}" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center" Margin="0,0,5,0">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="#38BDF8" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsAllMuted}" Value="True">
+                                                        <Setter Property="Foreground" Value="#FB7185" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <TextBlock Text="{Binding MuteAllLabel}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button Content="−" Style="{StaticResource SecondaryButton}" Padding="6,2" FontSize="12" FontWeight="Bold" Click="OnStepMasterVolumeClick" Tag="-5" ToolTip="Decrease volume (-5%) across all devices" />
+                            <Slider Width="92" Minimum="0" Maximum="100" Value="{Binding MasterVolumePercent}" VerticalAlignment="Center" Margin="6,0" ToolTip="Adjust master volume across all connected devices" />
+                            <Button Content="+" Style="{StaticResource SecondaryButton}" Padding="6,2" FontSize="12" FontWeight="Bold" Click="OnStepMasterVolumeClick" Tag="5" ToolTip="Increase volume (+5%) across all devices" />
+                            <TextBlock Text="{Binding MasterVolumeText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#38BDF8" MinWidth="36" TextAlignment="Right" VerticalAlignment="Center" Margin="6,0,2,0" />
                         </StackPanel>
                     </Border>
 
-                    <!-- Quick Preset Dropdown -->
-                    <ComboBox x:Name="TopPresetCombo" Width="190" ItemsSource="{Binding Presets}" DisplayMemberPath="Name"
-                              SelectionChanged="OnTopPresetSelectionChanged" Margin="0,0,12,0" VerticalAlignment="Center" />
+                     <!-- Quick Preset Dropdown -->
+                    <ComboBox x:Name="TopPresetCombo" Width="170" ItemsSource="{Binding Presets}" DisplayMemberPath="Name"
+                              SelectionChanged="OnTopPresetSelectionChanged" Margin="0,0,10,0" VerticalAlignment="Center" />
 
                     <!-- Quick Bypass Toggle -->
                     <Border Background="{StaticResource BgElevatedBrush}" CornerRadius="16" Padding="10,4" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
@@ -653,6 +682,62 @@
                             </DockPanel>
                         </Border>
 
+                        <!-- Master All-Devices Volume & Mute Bar -->
+                        <Border Style="{StaticResource FluentCard}" Margin="0,0,0,12" Padding="14">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="14" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="10" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="10" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="12" />
+                                    <ColumnDefinition Width="46" />
+                                </Grid.ColumnDefinitions>
+
+                                <Button Grid.Column="0" Click="OnToggleMuteAllClick" Padding="14,8" ToolTip="Mute or unmute every connected output device simultaneously">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsAllMuted}" Value="True">
+                                                    <Setter Property="Background" Value="#4C1D24" />
+                                                    <Setter Property="BorderBrush" Value="#F43F5E" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding MuteAllIcon}" FontFamily="Segoe MDL2 Assets" FontSize="15" VerticalAlignment="Center" Margin="0,0,8,0">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#38BDF8" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsAllMuted}" Value="True">
+                                                            <Setter Property="Foreground" Value="#FB7185" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding MuteAllLabel}" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button Grid.Column="2" Content="-5%" Style="{StaticResource SecondaryButton}" Padding="10,6" Click="OnStepMasterVolumeClick" Tag="-5" />
+                                <StackPanel Grid.Column="4" VerticalAlignment="Center">
+                                    <DockPanel Margin="0,0,0,2">
+                                        <TextBlock Text="Master Volume" FontSize="12" FontWeight="SemiBold" />
+                                        <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding ConnectedDeviceCountText}" FontSize="11" Foreground="#94A3B8" />
+                                    </DockPanel>
+                                    <Slider Minimum="0" Maximum="100" Value="{Binding MasterVolumePercent}" />
+                                </StackPanel>
+                                <Button Grid.Column="6" Content="+5%" Style="{StaticResource SecondaryButton}" Padding="10,6" Click="OnStepMasterVolumeClick" Tag="5" />
+                                <TextBlock Grid.Column="8" Text="{Binding MasterVolumeText}" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+
                         <!-- Acoustic Microphone Auto-Calibration Card (only active when a physical mic is attached!) -->
                         <Border Style="{StaticResource FluentCard}" Margin="0,0,0,14" Padding="14">
                             <StackPanel>
@@ -994,12 +1079,36 @@
                         </Border>
 
                         <!-- Startup & Tray Behavior -->
-                        <Border Style="{StaticResource FluentCard}">
+                        <Border Style="{StaticResource FluentCard}" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="System Tray &amp; Startup (Portable)" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10" />
                                 <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding StartWithWindows}" Content="Launch WinAudio automatically when Windows starts" Margin="0,0,0,10" />
                                 <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding StartMinimizedToTray}" Content="Start minimized to system tray (0% UI CPU overhead)" Margin="0,0,0,10" />
                                 <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding MinimizeToTrayOnClose}" Content="Minimize to system tray when clicking the window close (×) button" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Persistence & Factory Reset -->
+                        <Border Style="{StaticResource FluentCard}" BorderBrush="#4C1D24">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="Open Data Folder" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="OnOpenDataFolderClick" />
+                                        <Button Content="Reset Everything to Defaults" Click="OnResetAllDefaultsClick" Padding="14,7" FontWeight="SemiBold"
+                                                Background="#4C1D24" BorderBrush="#F43F5E" Foreground="#FECDD3" Style="{StaticResource SecondaryButton}" />
+                                    </StackPanel>
+                                    <StackPanel>
+                                        <TextBlock Text="Saved Settings &amp; Factory Reset" FontSize="15" FontWeight="SemiBold" />
+                                        <TextBlock Text="All DSP/EQ tweaks, multi-device delays, presets, rules, and preferences are automatically persisted across sessions in your portable Data folder."
+                                                   FontSize="11.5" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <Border Background="#111622" CornerRadius="6" Padding="10,6">
+                                    <TextBlock FontSize="11" Foreground="#64748B">
+                                        <Run Text="Portable Settings Path: " />
+                                        <Run Text="{Binding DataDirectoryPath, Mode=OneWay}" Foreground="#94A3B8" />
+                                    </TextBlock>
+                                </Border>
                             </StackPanel>
                         </Border>
                     </StackPanel>

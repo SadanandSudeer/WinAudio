@@ -87,6 +87,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly GlobalHotkeyService _hotkeys;
     private readonly DispatcherTimer _telemetryTimer;
     private readonly DispatcherTimer _autoProfileTimer;
+    private readonly DispatcherTimer _saveDebounceTimer;
     private bool _suppressPush;
     private bool _uiVisible = true;
     private string _activeSection = "Dashboard";
@@ -103,9 +104,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string _microphoneName = "";
     private bool _isCalibrating;
     private string _calibrationStatusText = "Enable 2+ devices to calibrate sync delay & levels using your microphone.";
+    private double _masterVolumePercent = 50.0;
+    private bool _isAllMuted;
+    private readonly Dictionary<string, (bool hwMuted, bool workerMuted)> _preMuteAllStates = new(StringComparer.OrdinalIgnoreCase);
 
-    public AppConfig Config { get; }
+    public AppConfig Config { get; private set; }
     public AudioProfile CurrentProfile { get; private set; }
+    public string DataDirectoryPath => _store.DataDirectory;
     public ObservableCollection<AudioProfile> Presets { get; } = new();
     public ObservableCollection<DeviceViewModel> Devices { get; } = new();
     public ObservableCollection<DeviceViewModel> PhysicalDevices { get; } = new();
@@ -136,7 +141,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         foreach (var h in Config.Hotkeys) HotkeyRows.Add(new HotkeyRowViewModel(h));
 
         var initial = Presets.FirstOrDefault(p => p.Id == Config.ActiveProfileId) ?? Presets[0];
-        CurrentProfile = initial.Clone();
+        CurrentProfile = Config.LastSessionProfile != null
+            ? Config.LastSessionProfile.Clone()
+            : initial.Clone();
+        _activeSection = string.IsNullOrWhiteSpace(Config.LastActiveSection) ? "Dashboard" : Config.LastActiveSection;
+
+        _saveDebounceTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(350)
+        };
+        _saveDebounceTimer.Tick += (_, _) =>
+        {
+            _saveDebounceTimer.Stop();
+            SaveConfigSafe();
+        };
 
         InitGraphicBandCollections();
         SyncBandsFromProfile();
@@ -269,6 +287,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 case "ToggleBypass":
                     GlobalBypass = !GlobalBypass;
                     break;
+                case "ToggleMuteAll":
+                    IsAllMuted = !IsAllMuted;
+                    break;
+                case "VolumeUpAll":
+                    StepMasterVolume(5.0);
+                    break;
+                case "VolumeDownAll":
+                    StepMasterVolume(-5.0);
+                    break;
                 case "CycleDevice":
                     CycleOutputDevice();
                     break;
@@ -295,16 +322,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private void SyncDirectLoopbackDeviceStates()
     {
         _suppressPush = true;
+        var activeVols = new List<float>();
         foreach (var d in PhysicalDevices)
         {
             bool isLoopbackSrc = (RoutingMode == WaRoutingMode.DirectLoopback && d.IsDefault);
             d.IsDirectLoopbackSource = isLoopbackSrc;
-            if (isLoopbackSrc && _engine.TryGetEndpointVolume(d.Id, out float vol, out bool muted, out float bal))
+            if (_engine.TryGetEndpointVolume(d.Id, out float vol, out bool muted, out float bal))
             {
-                d.SetVolumeMuteBalanceSilent(vol, muted, bal);
+                d.HardwareVolume = vol;
+                d.HardwareMuted = muted;
+                d.HardwareBalance = bal;
+                if (isLoopbackSrc)
+                {
+                    d.SetVolumeMuteBalanceSilent(vol, muted, bal);
+                }
+                if (d.IsMultiEnabled || d.IsDefault)
+                {
+                    activeVols.Add(vol);
+                }
             }
         }
+        if (activeVols.Count == 0 && PhysicalDevices.Count > 0)
+        {
+            activeVols.AddRange(PhysicalDevices.Select(d => d.HardwareVolume));
+        }
+        _masterVolumePercent = MasterVolumeMath.ComputeAveragePercent(activeVols);
+        _isAllMuted = PhysicalDevices.Count > 0 && PhysicalDevices.All(d => d.HardwareMuted);
         _suppressPush = false;
+
+        OnPropertyChanged(nameof(MasterVolumePercent));
+        OnPropertyChanged(nameof(MasterVolumeText));
+        OnPropertyChanged(nameof(IsAllMuted));
+        OnPropertyChanged(nameof(MuteAllIcon));
+        OnPropertyChanged(nameof(MuteAllLabel));
+        OnPropertyChanged(nameof(ConnectedDeviceCountText));
     }
 
     public void RestartEngine()
@@ -359,7 +410,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     if (vm.IsDirectLoopbackSource)
                     {
                         // Control the Windows Default Device directly via Core Audio IAudioEndpointVolume
-                        _engine.SetEndpointVolume(vm.Id, vm.Volume, vm.Mute, vm.Balance);
+                        vm.HardwareVolume = Math.Clamp(vm.Volume, 0f, 1f);
+                        vm.HardwareMuted = vm.Mute;
+                        vm.HardwareBalance = vm.Balance;
+                        _engine.SetEndpointVolume(vm.Id, vm.HardwareVolume, vm.HardwareMuted, vm.HardwareBalance);
                         return;
                     }
                     ApplyOutputsToEngine();
@@ -469,17 +523,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private void PersistOutputSlots()
     {
-        Config.OutputSlots = PhysicalDevices.Select(d => new SavedOutputSlot
+        // Merge connected devices into saved slots so powered-off Bluetooth speakers keep their saved Sync Delay & Volume!
+        var byId = Config.OutputSlots.ToDictionary(s => s.DeviceId, StringComparer.OrdinalIgnoreCase);
+        foreach (var d in PhysicalDevices)
         {
-            DeviceId = d.Id,
-            DeviceName = d.Name,
-            Enabled = d.IsMultiEnabled,
-            Volume = d.Volume,
-            Mute = d.Mute,
-            Balance = d.Balance,
-            SyncDelayMs = d.SyncDelayMs,
-            CustomEqProfileId = d.CustomEqProfileId
-        }).ToList();
+            byId[d.Id] = new SavedOutputSlot
+            {
+                DeviceId = d.Id,
+                DeviceName = d.Name,
+                Enabled = d.IsMultiEnabled,
+                Volume = d.Volume,
+                Mute = d.Mute,
+                Balance = d.Balance,
+                SyncDelayMs = d.SyncDelayMs,
+                CustomEqProfileId = d.CustomEqProfileId
+            };
+        }
+        Config.OutputSlots = byId.Values.ToList();
         SaveConfigSafe();
     }
 
@@ -576,6 +636,70 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         _engine.ApplyProfile(CurrentProfile, Config.GlobalBypass);
         RequestCurveRedraw();
+        ScheduleSessionSave();
+    }
+
+    private void ScheduleSessionSave()
+    {
+        if (_suppressPush) return;
+        _saveDebounceTimer.Stop();
+        _saveDebounceTimer.Start();
+    }
+
+    public void ResetEverythingToDefaults()
+    {
+        _saveDebounceTimer.Stop();
+        _suppressPush = true;
+
+        // 1. Disable Windows startup & unregister all global hotkeys
+        StartupService.SetAutoStart(false, false);
+        _hotkeys.UnregisterAll();
+
+        // 2. Wipe persisted config.json & user_presets.json and create fresh default config
+        Config = _store.ResetAllToDefaults();
+
+        // 3. Reload built-in presets & clear rules/mappings/hotkeys
+        Presets.Clear();
+        foreach (var p in _store.LoadAllPresets()) Presets.Add(p);
+
+        AppRules.Clear();
+        DeviceMappings.Clear();
+        HotkeyRows.Clear();
+        foreach (var h in Config.Hotkeys) HotkeyRows.Add(new HotkeyRowViewModel(h));
+
+        CurrentProfile = Presets[0].Clone(); // Flat (Reference)
+        Config.ActiveProfileId = CurrentProfile.Id;
+        ActiveAutoProfileStatus = "Reset to Defaults";
+        _activeSection = "Settings";
+        _testToneEnabled = false;
+        _engine.SetTestTone(false);
+
+        SyncBandsFromProfile();
+
+        // 4. Unmute all devices & clear per-device sync delays/trims
+        _preMuteAllStates.Clear();
+        _isAllMuted = false;
+        foreach (var d in PhysicalDevices)
+        {
+            d.HardwareMuted = false;
+            _engine.SetEndpointVolume(d.Id, d.HardwareVolume, false, 0f);
+            d.SyncDelayMs = 0f;
+            d.Balance = 0f;
+            d.Mute = false;
+            d.CustomEqProfileId = null;
+            if (!d.IsDirectLoopbackSource) d.Volume = 1.0f;
+        }
+
+        _suppressPush = false;
+
+        // 5. Re-apply defaults to engine & UI
+        ApplyHotkeys();
+        RefreshDevices();
+        RestartEngine();
+        NotifyAllDspProperties();
+        RequestCurveRedraw();
+        SaveConfigSafe();
+        NotifyTray();
     }
 
     private float[]? _curveFreqCache;
@@ -589,6 +713,114 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public void TriggerSyncPulse() => _engine.TriggerSyncPulse();
+
+    public void StepMasterVolume(double deltaPercent)
+    {
+        MasterVolumePercent = Math.Clamp(Math.Round(MasterVolumePercent + deltaPercent), 0.0, 100.0);
+    }
+
+    public double MasterVolumePercent
+    {
+        get => _masterVolumePercent;
+        set
+        {
+            double clamped = Math.Clamp(value, 0.0, 100.0);
+            if (Math.Abs(_masterVolumePercent - clamped) < 0.05) return;
+
+            float oldPct = (float)_masterVolumePercent;
+            float newPct = (float)clamped;
+            _masterVolumePercent = clamped;
+
+            // Automatically unmute all when the user actively raises Master Volume
+            if (_isAllMuted && newPct > oldPct)
+            {
+                ApplyMuteAll(false);
+            }
+
+            if (PhysicalDevices.Count > 0)
+            {
+                var currentVols = PhysicalDevices.Select(d => d.HardwareVolume).ToList();
+                var updated = MasterVolumeMath.ComputeUpdatedVolumes(currentVols, oldPct, newPct);
+
+                _suppressPush = true;
+                for (int i = 0; i < PhysicalDevices.Count; i++)
+                {
+                    var d = PhysicalDevices[i];
+                    d.HardwareVolume = updated[i];
+                    _engine.SetEndpointVolume(d.Id, d.HardwareVolume, d.HardwareMuted, d.HardwareBalance);
+                    if (d.IsDirectLoopbackSource)
+                    {
+                        d.SetVolumeMuteBalanceSilent(d.HardwareVolume, d.HardwareMuted, d.HardwareBalance);
+                    }
+                }
+                _suppressPush = false;
+            }
+
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MasterVolumeText));
+        }
+    }
+
+    public string MasterVolumeText => $"{Math.Round(MasterVolumePercent)}%";
+    public string ConnectedDeviceCountText => $"All {PhysicalDevices.Count} Connected Devices";
+
+    public bool IsAllMuted
+    {
+        get => _isAllMuted;
+        set
+        {
+            if (_isAllMuted == value) return;
+            ApplyMuteAll(value);
+        }
+    }
+
+    public string MuteAllIcon => IsAllMuted ? "\uE74F" : "\uE767";
+    public string MuteAllLabel => IsAllMuted ? "Unmute All" : "Mute All";
+
+    private void ApplyMuteAll(bool muteAll)
+    {
+        _isAllMuted = muteAll;
+        _suppressPush = true;
+
+        if (muteAll)
+        {
+            _preMuteAllStates.Clear();
+            foreach (var d in PhysicalDevices)
+            {
+                _preMuteAllStates[d.Id] = (d.HardwareMuted, d.Mute);
+                d.HardwareMuted = true;
+                _engine.SetEndpointVolume(d.Id, d.HardwareVolume, true, d.HardwareBalance);
+                d.Mute = true;
+            }
+        }
+        else
+        {
+            // If all devices were already muted before Mute All was clicked, unmute every device cleanly
+            bool allWereMutedBefore = _preMuteAllStates.Count > 0 && _preMuteAllStates.Values.All(s => s.hwMuted && s.workerMuted);
+            foreach (var d in PhysicalDevices)
+            {
+                bool restoreHwMuted = false;
+                bool restoreWorkerMuted = false;
+                if (!allWereMutedBefore && _preMuteAllStates.TryGetValue(d.Id, out var prev))
+                {
+                    restoreHwMuted = prev.hwMuted;
+                    restoreWorkerMuted = prev.workerMuted;
+                }
+                d.HardwareMuted = restoreHwMuted;
+                _engine.SetEndpointVolume(d.Id, d.HardwareVolume, restoreHwMuted, d.HardwareBalance);
+                d.Mute = d.IsDirectLoopbackSource ? restoreHwMuted : restoreWorkerMuted;
+            }
+            _preMuteAllStates.Clear();
+        }
+
+        _suppressPush = false;
+        ApplyOutputsToEngine();
+
+        OnPropertyChanged(nameof(IsAllMuted));
+        OnPropertyChanged(nameof(MuteAllIcon));
+        OnPropertyChanged(nameof(MuteAllLabel));
+        NotifyTray();
+    }
 
     public void RefreshMicrophoneStatus()
     {
@@ -794,10 +1026,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     private void NotifyTray() => TrayRefreshRequested?.Invoke();
-    public void SaveConfigSafe() { try { _store.SaveConfig(Config); } catch { } }
+    public void SaveConfigSafe()
+    {
+        try
+        {
+            Config.LastSessionProfile = CurrentProfile.Clone();
+            Config.LastActiveSection = _activeSection;
+            _store.SaveConfig(Config);
+        }
+        catch { }
+    }
 
     // --- Bound Properties ---
-    public string ActiveSection { get => _activeSection; set { _activeSection = value; OnPropertyChanged(); } }
+    public string ActiveSection
+    {
+        get => _activeSection;
+        set
+        {
+            if (_activeSection != value)
+            {
+                _activeSection = value;
+                Config.LastActiveSection = value;
+                OnPropertyChanged();
+                SaveConfigSafe();
+            }
+        }
+    }
     public string ActiveAutoProfileStatus { get => _activeAutoProfileStatus; set { _activeAutoProfileStatus = value; OnPropertyChanged(); } }
     public string StatusBanner { get => _statusBanner; set { _statusBanner = value; OnPropertyChanged(); } }
 
@@ -1036,8 +1290,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        _saveDebounceTimer.Stop();
         _telemetryTimer.Stop();
         _autoProfileTimer.Stop();
+        PersistOutputSlots();
         SaveConfigSafe();
         _hotkeys.Dispose();
         _engine.Dispose();

@@ -58,6 +58,16 @@ public partial class TrayFlyoutWindow : Window
         }
     }
 
+    private void OnToggleMuteAllClick(object sender, RoutedEventArgs e) => _vm.IsAllMuted = !_vm.IsAllMuted;
+
+    private void OnStepMasterVolumeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button btn && btn.Tag is string s && double.TryParse(s, out double delta))
+        {
+            _vm.StepMasterVolume(delta);
+        }
+    }
+
     private void OnOpenMain(object sender, RoutedEventArgs e) => OpenMainRequested?.Invoke();
     private void OnExit(object sender, RoutedEventArgs e) => ExitRequested?.Invoke();
     private void OnDeactivated(object? sender, EventArgs e) => Hide();

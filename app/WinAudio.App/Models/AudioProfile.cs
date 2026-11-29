@@ -263,6 +263,8 @@ public sealed class SavedOutputSlot
 public sealed class AppConfig
 {
     public string ActiveProfileId { get; set; } = "flat";
+    public AudioProfile? LastSessionProfile { get; set; }
+    public string LastActiveSection { get; set; } = "Dashboard";
     public bool GlobalBypass { get; set; }
     public bool PreferVirtualSink { get; set; } = true;
     public string? PreferredVirtualSinkId { get; set; }
@@ -287,6 +289,9 @@ public sealed class AppConfig
     public static List<HotkeyBinding> CreateDefaultHotkeys() => new()
     {
         new() { ActionId = "ToggleBypass", DisplayName = "Toggle Quick Bypass", Modifiers = 0, VirtualKey = 0, Enabled = false },
+        new() { ActionId = "ToggleMuteAll", DisplayName = "Mute / Unmute All Devices", Modifiers = 0, VirtualKey = 0, Enabled = false },
+        new() { ActionId = "VolumeUpAll", DisplayName = "Master Volume Up (+5% All Devices)", Modifiers = 0, VirtualKey = 0, Enabled = false },
+        new() { ActionId = "VolumeDownAll", DisplayName = "Master Volume Down (-5% All Devices)", Modifiers = 0, VirtualKey = 0, Enabled = false },
         new() { ActionId = "CycleDevice", DisplayName = "Cycle Primary Output Device", Modifiers = 0, VirtualKey = 0, Enabled = false },
         new() { ActionId = "ToggleMultiDevice", DisplayName = "Toggle Multi-Device Output", Modifiers = 0, VirtualKey = 0, Enabled = false },
         new() { ActionId = "NextPreset", DisplayName = "Next Preset", Modifiers = 0, VirtualKey = 0, Enabled = false }

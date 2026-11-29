@@ -24,11 +24,21 @@ dotnet run --project "$root\app\WinAudio.Tests\WinAudio.Tests.csproj" -c Release
 if ($LASTEXITCODE -ne 0) { throw ".NET tests failed." }
 
 Write-Host "`n=== 5. Packaging Portable Bundle -> dist\WinAudio ===" -ForegroundColor Cyan
+$savedDataBackup = $null
+$existingDataDir = Join-Path $distDir "Data"
+if (Test-Path $existingDataDir) {
+    $savedDataBackup = Join-Path $env:TEMP ("WinAudio_DataBackup_" + [Guid]::NewGuid().ToString("N"))
+    Copy-Item -Recurse -Force $existingDataDir $savedDataBackup
+}
 if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
 dotnet publish "$root\app\WinAudio.App\WinAudio.App.csproj" -c Release -r win-x64 --self-contained false -o "$distDir"
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
 
 Copy-Item "$buildDir\WinAudioEngine.dll" "$distDir\WinAudioEngine.dll" -Force
+if ($savedDataBackup -and (Test-Path $savedDataBackup)) {
+    Copy-Item -Recurse -Force $savedDataBackup (Join-Path $distDir "Data")
+    Remove-Item -Recurse -Force $savedDataBackup
+}
 
 @"
 WinAudio v1.0.0 — Portable Windows 11 Sound Controller

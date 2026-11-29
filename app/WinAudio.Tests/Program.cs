@@ -141,5 +141,80 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
     Check(r4.ProfileId == "flat", "Manual Profile Lock overrides all automatic rules", r4.ProfileId);
 }
 
+// 6. Master All-Devices Volume Math (delta scaling, relative offset preservation, 0/100 clamp)
+{
+    var initial = new[] { 0.40f, 0.70f, 0.90f };
+    float avg = MasterVolumeMath.ComputeAveragePercent(initial);
+    Check(Math.Abs(avg - 67f) <= 1f, "MasterVolumeMath computes average across connected devices", $"avg={avg}");
+
+    var raised = MasterVolumeMath.ComputeUpdatedVolumes(initial, 67f, 77f);
+    Check(Math.Abs(raised[0] - 0.50f) < 0.005f && Math.Abs(raised[1] - 0.80f) < 0.005f && Math.Abs(raised[2] - 1.00f) < 0.005f,
+          "MasterVolumeMath raises all devices proportionally while clamping safely at 100%");
+
+    var zeroed = MasterVolumeMath.ComputeUpdatedVolumes(initial, 67f, 0f);
+    Check(zeroed.All(v => v == 0f), "MasterVolumeMath sets all devices cleanly to 0% at minimum");
+
+    var maxed = MasterVolumeMath.ComputeUpdatedVolumes(initial, 67f, 100f);
+    Check(maxed.All(v => v == 1f), "MasterVolumeMath sets all devices cleanly to 100% at maximum");
+
+    var defaultHotkeys = AppConfig.CreateDefaultHotkeys();
+    Check(defaultHotkeys.Any(h => h.ActionId == "ToggleMuteAll") && defaultHotkeys.All(h => !h.IsBound),
+          "New ToggleMuteAll / VolumeUpAll / VolumeDownAll opt-in hotkeys exist and start unbound");
+}
+
+// 7. Full Session Persistence & Factory Reset Verification
+{
+    string tempDir = Path.Combine(Path.GetTempPath(), "WinAudioPersist_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(tempDir, "Presets"));
+    File.Copy(Path.Combine(AppContext.BaseDirectory, "Presets", "default_presets.json"),
+              Path.Combine(tempDir, "Presets", "default_presets.json"), true);
+
+    var store = new PresetStore(tempDir);
+    var cfg = store.LoadConfig();
+    cfg.BufferLatencyMs = 35;
+    cfg.MultiDeviceEnabled = true;
+    cfg.LastActiveSection = "Outputs";
+    cfg.AutoCalibrateOnDeviceAdd = false;
+    cfg.CalibrateVolumeLevel = true;
+    cfg.LastSessionProfile = new AudioProfile { BassEnabled = true, BassBoostDb = 6.5f, MaximizerBoostDb = 4.0f };
+    cfg.LastSessionProfile.Eq.Graphic10Db[3] = -3.5f;
+    cfg.OutputSlots.Add(new SavedOutputSlot { DeviceId = "bt-jbl", DeviceName = "JBL", Enabled = true, SyncDelayMs = 24f, Volume = 0.85f });
+    store.SaveConfig(cfg);
+
+    // Also save a custom user preset
+    var presets = store.LoadAllPresets();
+    presets.Add(new AudioProfile { Name = "Custom Night", IsBuiltIn = false, BassBoostDb = 2.0f });
+    store.SaveUserPresets(presets);
+
+    // Reload from a brand new PresetStore instance (simulates app restart)
+    var store2 = new PresetStore(tempDir);
+    var loaded = store2.LoadConfig();
+    Check(loaded.BufferLatencyMs == 35 &&
+          loaded.MultiDeviceEnabled &&
+          loaded.LastActiveSection == "Outputs" &&
+          !loaded.AutoCalibrateOnDeviceAdd &&
+          loaded.CalibrateVolumeLevel &&
+          loaded.LastSessionProfile != null &&
+          Math.Abs(loaded.LastSessionProfile.BassBoostDb - 6.5f) < 0.01f &&
+          Math.Abs(loaded.LastSessionProfile.Eq.Graphic10Db[3] - (-3.5f)) < 0.01f &&
+          loaded.OutputSlots.Any(s => s.DeviceId == "bt-jbl" && Math.Abs(s.SyncDelayMs - 24f) < 0.01f),
+          "Session persistence restores DSP/EQ tweaks, multi-device delays, and settings across restart");
+
+    // Factory reset must wipe all user settings & custom presets back to clean defaults
+    var resetCfg = store2.ResetAllToDefaults();
+    var reloadedAfterReset = new PresetStore(tempDir).LoadConfig();
+    var presetsAfterReset = new PresetStore(tempDir).LoadAllPresets();
+    Check(resetCfg.BufferLatencyMs == 15 &&
+          !reloadedAfterReset.MultiDeviceEnabled &&
+          reloadedAfterReset.LastSessionProfile == null &&
+          reloadedAfterReset.OutputSlots.Count == 0 &&
+          reloadedAfterReset.LastActiveSection == "Dashboard" &&
+          presetsAfterReset.Count == 10 &&
+          presetsAfterReset.All(p => p.IsBuiltIn),
+          "ResetAllToDefaults wipes custom presets and restores every setting to clean factory defaults");
+
+    Directory.Delete(tempDir, true);
+}
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;
