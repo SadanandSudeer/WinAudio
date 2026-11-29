@@ -21,6 +21,8 @@ add_library(WinAudioDSP STATIC
     engine/src/dsp/Maximizer.cpp
     engine/src/dsp/SpectrumAnalyzer.cpp
     engine/src/dsp/MasterDspChain.cpp
+    engine/src/dsp/SurroundUpmixer.cpp
+    engine/src/dsp/VbapSpatializer.cpp
     engine/src/audio/DriftResampler.cpp
     engine/src/audio/AcousticCalibrator.cpp
 )

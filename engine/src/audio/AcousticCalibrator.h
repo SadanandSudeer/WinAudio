@@ -12,6 +12,9 @@ struct ChirpAnalysis {
     float rmsDb = -90.0f;
     float confidence = 0.0f; // 0..1 normalized correlation SNR
     bool detected = false;
+    float lowBandDb = -90.0f;  // 450 - 900 Hz
+    float midBandDb = -90.0f;  // 900 - 2000 Hz
+    float highBandDb = -90.0f; // 2000 - 3800 Hz
 };
 
 // Acoustic Microphone Auto-Sync Calibrator.

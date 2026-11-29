@@ -101,6 +101,8 @@ public sealed class PresetStore
                 if (cfg != null)
                 {
                     if (cfg.LastSessionProfile != null) NormalizeProfile(cfg.LastSessionProfile);
+                    cfg.SurroundRoom ??= new SurroundRoomSettings();
+                    cfg.SurroundRoom.Speakers ??= new List<SpeakerPositionModel>();
                     EnsureHotkeyActions(cfg);
                     return cfg;
                 }

@@ -148,6 +148,7 @@ void CaptureWorker::workerLoop() {
     };
 
     std::vector<float> stereoBlock(4096 * 2, 0.0f);
+    std::vector<float> spatial8ChBlock(4096 * WA_SPATIAL_CHANNELS, 0.0f);
     std::shared_ptr<std::vector<std::shared_ptr<OutputWorker>>> cachedOutputs;
     uint64_t cachedOutputsVer = 0;
 
@@ -268,6 +269,7 @@ void CaptureWorker::workerLoop() {
         const int inCh = static_cast<int>(mixFmt->nChannels);
         sampleRate_.store(srInt, std::memory_order_release);
         dsp_.prepare(sr);
+        upmixer_.prepare(sr);
 
         // Immediately propagate exact capture sample rate to any already-running OutputWorkers
         {
@@ -366,6 +368,29 @@ void CaptureWorker::workerLoop() {
                     injectTestAndPulse(stereoBlock.data(), static_cast<int>(numFrames), sr);
                     dsp_.processBlock(stereoBlock.data(), static_cast<int>(numFrames));
 
+                    // N-Speaker Surround Room 8-channel spatial bus (discrete 5.1/7.1 or active stereo upmix)
+                    const WaSurroundRoomConfig srCfg = upmixer_.getConfig();
+                    const bool spatialEnabled = (srCfg.enabled != 0);
+                    if (spatialEnabled) {
+                        const size_t needed8 = static_cast<size_t>(numFrames) * WA_SPATIAL_CHANNELS;
+                        if (spatial8ChBlock.size() < needed8) {
+                            spatial8ChBlock.resize(needed8, 0.0f);
+                        }
+                        const bool hasDiscreteMulti = useFloat &&
+                                                      !(pktFlags & AUDCLNT_BUFFERFLAGS_SILENT) &&
+                                                      pData != nullptr &&
+                                                      inCh >= 4 &&
+                                                      srCfg.upmixMode != WA_UPMIX_FORCE_STEREO &&
+                                                      srCfg.orbitTestEnabled == 0;
+                        if (hasDiscreteMulti) {
+                            upmixer_.processDiscreteTo8Ch(reinterpret_cast<const float*>(pData), inCh,
+                                                          spatial8ChBlock.data(), static_cast<int>(numFrames));
+                        } else {
+                            upmixer_.processStereoTo8Ch(stereoBlock.data(), spatial8ChBlock.data(),
+                                                        static_cast<int>(numFrames));
+                        }
+                    }
+
                     // Lock-free fan-out: only refresh cached output list when configuration actually changes!
                     const uint64_t curVer = outputsVersion_.load(std::memory_order_acquire);
                     if (curVer != cachedOutputsVer) {
@@ -375,7 +400,11 @@ void CaptureWorker::workerLoop() {
                     }
                     if (cachedOutputs) {
                         for (const auto& worker : *cachedOutputs) {
-                            worker->pushAudio(stereoBlock.data(), numFrames, srInt);
+                            if (spatialEnabled && worker->usesSpatialMatrix()) {
+                                worker->pushSpatial8Ch(spatial8ChBlock.data(), numFrames, srInt);
+                            } else {
+                                worker->pushAudio(stereoBlock.data(), numFrames, srInt);
+                            }
                         }
                     }
 

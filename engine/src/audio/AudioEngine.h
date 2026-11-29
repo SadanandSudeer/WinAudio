@@ -35,6 +35,7 @@ public:
 
     void triggerSyncPulse() noexcept;
     void setTestTone(bool enabled, float freqHz, float gainDb) noexcept;
+    void setSurroundRoomConfig(const WaSurroundRoomConfig& cfg) noexcept;
     int32_t runMicCalibration(const std::vector<std::wstring>& deviceIds, std::vector<WaCalibrationResult>& outResults);
 
     void getTelemetry(WaTelemetry* outTelemetry, bool includeSpectrum);

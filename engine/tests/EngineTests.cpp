@@ -1,6 +1,8 @@
 #include "WinAudioABI.h"
 #include "dsp/MasterDspChain.h"
 #include "dsp/DspMath.h"
+#include "dsp/SurroundUpmixer.h"
+#include "dsp/VbapSpatializer.h"
 #include "audio/RingBuffer.h"
 #include "audio/DriftResampler.h"
 #include "audio/AcousticCalibrator.h"
@@ -579,6 +581,71 @@ void testAcousticMicCalibrationDsp() {
     check(results[0].recommendedVolume < results[1].recommendedVolume,
           "Relative loudness calibration trims louder speaker and boosts quieter speaker");
 
+    // Trim-down-first clip-safe 12 dB level matching test (1 close loud desk speaker vs 2 distant BT speakers)
+    {
+        std::vector<WaCalibrationResult> lvlRes(3);
+        lvlRes[0].succeeded = 1; lvlRes[0].measuredLatencyMs = 40.0f;  lvlRes[0].measuredLevelDb = -15.0f; // loud close desk
+        lvlRes[1].succeeded = 1; lvlRes[1].measuredLatencyMs = 150.0f; lvlRes[1].measuredLevelDb = -25.0f; // distant BT1
+        lvlRes[2].succeeded = 1; lvlRes[2].measuredLatencyMs = 160.0f; lvlRes[2].measuredLevelDb = -27.0f; // distant BT2
+        AcousticCalibrator::computeRelativeAdjustments(lvlRes);
+
+        const float eff0 = lvlRes[0].measuredLevelDb + linearToDb(lvlRes[0].recommendedVolume);
+        const float eff1 = lvlRes[1].measuredLevelDb + linearToDb(lvlRes[1].recommendedVolume);
+        const float eff2 = lvlRes[2].measuredLevelDb + linearToDb(lvlRes[2].recommendedVolume);
+        check(std::abs(eff0 - eff1) < 0.5f && std::abs(eff1 - eff2) < 0.5f && lvlRes[2].recommendedVolume <= 1.401f,
+              "Trim-down-first loudness calibration matches 12 dB close-vs-distant speaker gap cleanly without clipping",
+              "eff=" + std::to_string(eff0) + "/" + std::to_string(eff1) + "/" + std::to_string(eff2));
+    }
+
+    // 3-Band Timbre Calibration Test: muffled (-6 dB HF) vs bright (+6 dB HF) speaker recordings
+    {
+        auto filterChirp = [&](double shelfDb) {
+            std::vector<float> out = chirp;
+            StereoBiquad shelf;
+            shelf.setCoeffs(makeBiquad(WA_FILTER_HIGH_SHELF, sr, 2000.0, shelfDb, 0.7071));
+            for (size_t i = 0; i < out.size(); ++i) {
+                double l = out[i], r = 0.0;
+                shelf.process(l, r);
+                out[i] = static_cast<float>(l);
+            }
+            return out;
+        };
+
+        auto makeFilteredRec = [&](const std::vector<float>& c, double delayMs, uint32_t seed) {
+            std::vector<float> rec(static_cast<size_t>(sr * 1.0), 0.0f);
+            uint32_t rng = seed;
+            for (float& s : rec) {
+                rng = rng * 1664525u + 1013904223u;
+                s = ((static_cast<float>(rng >> 8) / 16777216.0f) * 2.0f - 1.0f) * 0.015f;
+            }
+            const size_t pos = static_cast<size_t>(std::round(((100.0 + delayMs) * 0.001) * sr));
+            for (size_t i = 0; i < c.size() && pos + i < rec.size(); ++i) {
+                rec[pos + i] += c[i] * 0.7f;
+            }
+            return rec;
+        };
+
+        auto aMuffled = AcousticCalibrator::analyzeRecording(makeFilteredRec(filterChirp(-6.0), 42.0, 0x1111u), sr, 0.100, 500.0);
+        auto aBright  = AcousticCalibrator::analyzeRecording(makeFilteredRec(filterChirp(+6.0), 118.0, 0x2222u), sr, 0.100, 500.0);
+
+        check(aMuffled.detected && aBright.detected &&
+              std::abs(aMuffled.latencyMs - 42.0f) < 1.0f &&
+              std::abs(aBright.latencyMs - 118.0f) < 1.0f,
+              "3-band timbre calibration keeps <1ms delay accuracy on muffled & bright speakers",
+              "muffledMs=" + std::to_string(aMuffled.latencyMs) + " brightMs=" + std::to_string(aBright.latencyMs));
+
+        std::vector<WaCalibrationResult> tRes(2);
+        tRes[0].succeeded = 1; tRes[0].measuredLatencyMs = aMuffled.latencyMs; tRes[0].measuredLevelDb = aMuffled.rmsDb;
+        tRes[0].lowBandDb = aMuffled.lowBandDb; tRes[0].midBandDb = aMuffled.midBandDb; tRes[0].highBandDb = aMuffled.highBandDb;
+        tRes[1].succeeded = 1; tRes[1].measuredLatencyMs = aBright.latencyMs; tRes[1].measuredLevelDb = aBright.rmsDb;
+        tRes[1].lowBandDb = aBright.lowBandDb; tRes[1].midBandDb = aBright.midBandDb; tRes[1].highBandDb = aBright.highBandDb;
+        AcousticCalibrator::computeRelativeAdjustments(tRes);
+
+        check(tRes[0].recommendedHighTrimDb > 1.5f && tRes[1].recommendedHighTrimDb < -1.5f,
+              "3-band timbre calibration assigns opposite compensating HF trims (boost muffled, tame bright)",
+              "muffledTrim=" + std::to_string(tRes[0].recommendedHighTrimDb) + " brightTrim=" + std::to_string(tRes[1].recommendedHighTrimDb));
+    }
+
     // Live hardware microphone detection check
     wchar_t micName[WA_DEVICE_NAME_LEN]{};
     int32_t hasMic = wa_get_microphone_info(nullptr, micName, WA_DEVICE_NAME_LEN);
@@ -587,11 +654,201 @@ void testAcousticMicCalibrationDsp() {
     check(hasMic == 0 || hasMic == 1, "wa_get_microphone_info executes cleanly against host Windows WASAPI");
 }
 
+void testVbapConstantPowerAndRoles() {
+    const std::vector<std::vector<float>> layouts = {
+        { -30.0f, 30.0f },                                                 // N = 2 stereo
+        { -40.0f, 40.0f, 180.0f },                                         // N = 3 triangle
+        { -45.0f, 45.0f, -135.0f, 135.0f },                                // N = 4 quad
+        { -30.0f, 30.0f, 0.0f, -110.0f, 110.0f },                          // N = 5 surround
+        { -35.0f, 25.0f, 80.0f, 145.0f, -155.0f, -95.0f, -5.0f }           // N = 7 asymmetric
+    };
+
+    bool allUnitPower = true;
+    bool allFiniteNonNeg = true;
+    float worstErr = 0.0f;
+
+    for (const auto& layout : layouts) {
+        for (int deg = -180; deg < 180; deg += 5) {
+            auto gains = VbapSpatializer::computePanningGains2D(layout, static_cast<float>(deg));
+            if (gains.size() != layout.size()) {
+                allUnitPower = false;
+                continue;
+            }
+            double sumSq = 0.0;
+            for (float g : gains) {
+                if (!std::isfinite(g) || g < -1e-6f) allFiniteNonNeg = false;
+                sumSq += static_cast<double>(g) * g;
+            }
+            float err = static_cast<float>(std::abs(sumSq - 1.0));
+            worstErr = std::max(worstErr, err);
+            if (err > 1e-3f) allUnitPower = false;
+        }
+    }
+
+    check(allFiniteNonNeg && allUnitPower,
+          "VBAP 2D constant-power law (sum g_i^2 == 1.0 +/- 1e-3) across N=2,3,4,5,7 & 360 deg",
+          "worstErr=" + std::to_string(worstErr));
+
+    // Exact unity on aligned speaker angle
+    auto aligned = VbapSpatializer::computePanningGains2D({ -45.0f, 45.0f, -135.0f, 135.0f }, 45.0f);
+    check(std::abs(aligned[1] - 1.0f) < 1e-4f && aligned[0] < 1e-4f && aligned[2] < 1e-4f && aligned[3] < 1e-4f,
+          "VBAP assigns exact unity (1.0) when source angle matches a speaker angle");
+
+    // Full ABI matrix solver with StereoPair + PointMono + SmallSatellite + SubwooferLfe
+    WaSpeakerLayoutEntry entries[4]{};
+    wcscpy_s(entries[0].deviceId, L"front-pair"); entries[0].angleDeg = 0.0f;    entries[0].distanceMeters = 1.5f; entries[0].role = WA_ROLE_STEREO_PAIR;     entries[0].enabled = 1;
+    wcscpy_s(entries[1].deviceId, L"rear-left");  entries[1].angleDeg = -135.0f; entries[1].distanceMeters = 2.0f; entries[1].role = WA_ROLE_SMALL_SATELLITE; entries[1].enabled = 1;
+    wcscpy_s(entries[2].deviceId, L"rear-right"); entries[2].angleDeg = 135.0f;  entries[2].distanceMeters = 2.0f; entries[2].role = WA_ROLE_POINT_MONO;      entries[2].enabled = 1;
+    wcscpy_s(entries[3].deviceId, L"sub");        entries[3].angleDeg = 180.0f;  entries[3].distanceMeters = 2.5f; entries[3].role = WA_ROLE_SUBWOOFER_LFE;   entries[3].enabled = 1;
+
+    WaSpeakerVbapMatrix mats[4]{};
+    wa_compute_vbap_matrices(entries, 4, mats);
+
+    check(mats[1].highPassSatellite == 1 && mats[2].highPassSatellite == 0,
+          "VBAP matrix flags SmallSatellite for 120 Hz HPF");
+    check(mats[3].mixL[CH_LFE] > 0.9f && mats[3].mixL[CH_FL] == 0.0f && mats[1].mixL[CH_LFE] == 0.0f,
+          "VBAP routes LFE exclusively to dedicated Subwoofer and excludes SmallSatellite");
+    check(mats[0].mixL[CH_FL] > mats[0].mixR[CH_FL] && mats[0].mixR[CH_FR] > mats[0].mixL[CH_FR],
+          "VBAP StereoPair splits FL to Left driver and FR to Right driver");
+}
+
+void testSurroundUpmixerAndHaas() {
+    constexpr double sr = 48000.0;
+    SurroundUpmixer upmixer;
+    upmixer.prepare(sr);
+
+    auto cfg = SurroundUpmixer::defaultConfig();
+    cfg.enabled = 1;
+    cfg.centerFocus = 1.0f;
+    cfg.surroundWidth = 1.0f;
+    cfg.rearHaasDelayMs = 12.0f;
+    upmixer.setConfig(cfg);
+
+    // 1. In-phase mono (L == R, 1 kHz) -> strong FC, minimal SL/SR leak
+    {
+        const int N = 24000;
+        std::vector<float> in2(N * 2), out8(N * 8);
+        for (int i = 0; i < N; ++i) {
+            float s = static_cast<float>(0.4 * std::sin(kTwoPi * 1000.0 * i / sr));
+            in2[i * 2] = s;
+            in2[i * 2 + 1] = s;
+        }
+        upmixer.processStereoTo8Ch(in2.data(), out8.data(), N);
+
+        double fcSq = 0.0, slSq = 0.0;
+        for (int i = N / 2; i < N; ++i) {
+            fcSq += out8[i * 8 + CH_FC] * out8[i * 8 + CH_FC];
+            slSq += out8[i * 8 + CH_SL] * out8[i * 8 + CH_SL];
+        }
+        double ratioDb = 10.0 * std::log10(std::max(1e-12, fcSq) / std::max(1e-12, slSq));
+        check(ratioDb > 18.0,
+              "SurroundUpmixer routes in-phase mono (L==R) cleanly to Center (FC) with >18 dB rear rejection",
+              "fc/sl_dB=" + std::to_string(ratioDb));
+    }
+
+    // 2. Anti-phase side signal (L == -R, 1 kHz) -> strong SL/SR, near-zero FC
+    {
+        upmixer.reset();
+        const int N = 24000;
+        std::vector<float> in2(N * 2), out8(N * 8);
+        for (int i = 0; i < N; ++i) {
+            float s = static_cast<float>(0.4 * std::sin(kTwoPi * 1000.0 * i / sr));
+            in2[i * 2] = s;
+            in2[i * 2 + 1] = -s;
+        }
+        upmixer.processStereoTo8Ch(in2.data(), out8.data(), N);
+
+        double fcSq = 0.0, slSq = 0.0, srSq = 0.0;
+        for (int i = N / 2; i < N; ++i) {
+            fcSq += out8[i * 8 + CH_FC] * out8[i * 8 + CH_FC];
+            slSq += out8[i * 8 + CH_SL] * out8[i * 8 + CH_SL];
+            srSq += out8[i * 8 + CH_SR] * out8[i * 8 + CH_SR];
+        }
+        double ratioDb = 10.0 * std::log10(std::max(1e-12, slSq + srSq) / std::max(1e-12, fcSq));
+        check(ratioDb > 30.0,
+              "SurroundUpmixer routes anti-phase ambience (L==-R) to SL/SR with >30 dB center rejection",
+              "surr/fc_dB=" + std::to_string(ratioDb));
+    }
+
+    // 3. Rear Decorrelation (SL vs SR cross-correlation |r| < 0.45 on wideband anti-phase noise) & Haas Delay
+    {
+        upmixer.reset();
+        const int N = 24000;
+        std::vector<float> in2(N * 2), out8(N * 8);
+        uint32_t rng = 0xCAFEBABEu;
+        for (int i = 0; i < N; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            float n = ((static_cast<float>(rng >> 8) / 16777216.0f) * 2.0f - 1.0f) * 0.4f;
+            in2[i * 2] = n;
+            in2[i * 2 + 1] = -n;
+        }
+        upmixer.processStereoTo8Ch(in2.data(), out8.data(), N);
+
+        double dot = 0.0, eL = 0.0, eR = 0.0;
+        for (int i = N / 3; i < N; ++i) {
+            double sl = out8[i * 8 + CH_SL];
+            double sR = out8[i * 8 + CH_SR];
+            dot += sl * sR;
+            eL += sl * sl;
+            eR += sR * sR;
+        }
+        double corr = std::abs(dot) / std::sqrt(std::max(1e-12, eL * eR));
+        check(corr < 0.45,
+              "Schroeder all-pass rear decorrelator keeps SL vs SR cross-correlation |r| < 0.45",
+              "|r|=" + std::to_string(corr));
+
+        // Haas delay arrival check: anti-phase impulse at sample 200 should arrive at SL around 200 + 576 (12 ms)
+        upmixer.reset();
+        const int impN = 2400;
+        std::vector<float> impIn(impN * 2, 0.0f), impOut(impN * 8, 0.0f);
+        impIn[200 * 2] = 0.8f;
+        impIn[200 * 2 + 1] = -0.8f;
+        upmixer.processStereoTo8Ch(impIn.data(), impOut.data(), impN);
+
+        int firstRearSample = -1;
+        for (int i = 0; i < impN; ++i) {
+            if (std::abs(impOut[i * 8 + CH_SL]) > 0.01f) {
+                firstRearSample = i;
+                break;
+            }
+        }
+        const int delaySamples = firstRearSample - 200;
+        const double delayMs = (delaySamples / sr) * 1000.0;
+        check(firstRearSample > 200 && delayMs >= 11.0 && delayMs <= 16.0,
+              "Rear Haas precedence delay delays SL/SR onset by ~12 ms",
+              "onsetMs=" + std::to_string(delayMs));
+    }
+
+    // 4. 360-degree Orbit Sound Test rotates smoothly and outputs bounded energy
+    {
+        upmixer.reset();
+        cfg.orbitTestEnabled = 1;
+        upmixer.setConfig(cfg);
+        std::vector<float> dummyIn(480 * 2, 0.0f);
+        std::vector<float> out8(480 * 8, 0.0f);
+        float startAngle = upmixer.currentOrbitAngleDeg();
+        float maxPeak = 0.0f;
+        for (int blk = 0; blk < 100; ++blk) { // 1.0 second
+            upmixer.processStereoTo8Ch(dummyIn.data(), out8.data(), 480);
+            for (float v : out8) maxPeak = std::max(maxPeak, std::abs(v));
+        }
+        float endAngle = upmixer.currentOrbitAngleDeg();
+        check(maxPeak > 0.02f && maxPeak <= 1.0f && std::abs(endAngle - startAngle) > 20.0f,
+              "360-deg Orbit Sound Test advances azimuth smoothly and stays bounded",
+              "start=" + std::to_string(startAngle) + " end=" + std::to_string(endAngle) + " peak=" + std::to_string(maxPeak));
+    }
+}
+
 void testLiveWasapiAndAbiExports() {
     WaAbiSizes sizes{};
     wa_get_abi_sizes(&sizes);
-    check(sizes.abiVersion == WA_ABI_VERSION && sizes.sizeDspParams == static_cast<int32_t>(sizeof(WaDspParams)),
-          "C-ABI wa_get_abi_sizes matches compiled struct layout");
+    check(sizes.abiVersion == WA_ABI_VERSION &&
+          sizes.sizeDspParams == static_cast<int32_t>(sizeof(WaDspParams)) &&
+          sizes.sizeOutputSlotConfig == static_cast<int32_t>(sizeof(WaOutputSlotConfig)) &&
+          sizes.sizeSpeakerLayoutEntry == static_cast<int32_t>(sizeof(WaSpeakerLayoutEntry)) &&
+          sizes.sizeSpeakerVbapMatrix == static_cast<int32_t>(sizeof(WaSpeakerVbapMatrix)) &&
+          sizes.sizeSurroundRoomConfig == static_cast<int32_t>(sizeof(WaSurroundRoomConfig)),
+          "C-ABI wa_get_abi_sizes matches compiled v2 struct layout");
 
     WaEngineHandle eng = wa_create();
     check(eng != nullptr, "wa_create returns valid native engine handle");
@@ -644,6 +901,8 @@ int main() {
     testRingBufferConcurrency();
     testAsrcDriftAndSyncDelay();
     testAcousticMicCalibrationDsp();
+    testVbapConstantPowerAndRoles();
+    testSurroundUpmixerAndHaas();
     testLiveWasapiAndAbiExports();
 
     std::printf("\nSummary: %d passed, %d failed\n", gPassed, gFailed);

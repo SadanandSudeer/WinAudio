@@ -168,7 +168,8 @@ ChirpAnalysis AcousticCalibrator::analyzeRecording(const std::vector<float>& mic
     const double exactLagSamples = static_cast<double>(bestIdx) + fracOffset;
     res.latencyMs = static_cast<float>(std::max(0.0, (exactLagSamples / workRate) * 1000.0));
 
-    // Measure acoustic RMS loudness over the detected chirp window in original micMono
+    // Measure acoustic RMS loudness & 3-band spectral timbre (Low 450-900, Mid 900-2000, High 2000-3800 Hz)
+    // over the detected chirp window in original full-rate micMono (immune to decimation rolloff).
     const int origStart = std::clamp((startLag + bestIdx) * decimate, 0, static_cast<int>(micMono.size()) - 1);
     const int origLen = std::min(static_cast<int>(micMono.size()) - origStart, refLen * decimate);
     double sumSq = 0.0;
@@ -178,6 +179,49 @@ ChirpAnalysis AcousticCalibrator::analyzeRecording(const std::vector<float>& mic
     }
     const float rms = static_cast<float>(std::sqrt(sumSq / std::max(1, origLen)));
     res.rmsDb = dsp::linearToDb(rms);
+
+    if (origLen >= 64) {
+        auto fullRef = generateLogChirp(micSampleRate, 1.0f);
+        const int evalLen = std::min(origLen, static_cast<int>(fullRef.size()));
+        double refSq = 0.0;
+        for (int i = 0; i < evalLen; ++i) {
+            refSq += static_cast<double>(fullRef[i]) * fullRef[i];
+        }
+        const double refRms = std::sqrt(std::max(1e-12, refSq / std::max(1, evalLen)));
+
+        auto goertzelPower = [&](const float* data, int n, double freqHz) -> double {
+            if (freqHz >= micSampleRate * 0.45) return 0.0;
+            const double w = dsp::kTwoPi * freqHz / micSampleRate;
+            const double coeff = 2.0 * std::cos(w);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+            for (int i = 0; i < n; ++i) {
+                s0 = static_cast<double>(data[i]) + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            return std::max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+        };
+
+        auto measureBandDb = [&](double fLo, double fHi, int probes) -> float {
+            double micPow = 0.0;
+            double refPow = 0.0;
+            const double ratio = fHi / fLo;
+            for (int p = 0; p < probes; ++p) {
+                const double u = (static_cast<double>(p) + 0.5) / static_cast<double>(probes);
+                const double f = fLo * std::pow(ratio, u);
+                if (f >= micSampleRate * 0.42) continue;
+                micPow += goertzelPower(micMono.data() + origStart, evalLen, f);
+                refPow += goertzelPower(fullRef.data(), evalLen, f);
+            }
+            if (refPow <= 1e-12) return res.rmsDb;
+            const float bandRms = static_cast<float>(refRms * std::sqrt(micPow / refPow));
+            return dsp::linearToDb(bandRms);
+        };
+
+        res.lowBandDb = measureBandDb(450.0, 900.0, 6);
+        res.midBandDb = measureBandDb(900.0, 2000.0, 7);
+        res.highBandDb = measureBandDb(2000.0, 3800.0, 7);
+    }
 
     // Confidence combines absolute normalized correlation + peak-to-median sharpness
     const double snrFactor = std::clamp((peakToMedian - 2.2) / 6.0, 0.0, 1.0);
@@ -189,32 +233,66 @@ ChirpAnalysis AcousticCalibrator::analyzeRecording(const std::vector<float>& mic
 
 void AcousticCalibrator::computeRelativeAdjustments(std::vector<WaCalibrationResult>& results) {
     float maxLatencyMs = 0.0f;
-    float sumLevelDb = 0.0f;
+    float minLevelDb = 1e6f;
+    float maxLevelDb = -1e6f;
     int validCount = 0;
+    std::vector<float> levelsDb;
+    std::vector<float> lowTilts;
+    std::vector<float> highTilts;
 
     for (const auto& r : results) {
         if (r.succeeded) {
             maxLatencyMs = std::max(maxLatencyMs, r.measuredLatencyMs);
-            sumLevelDb += r.measuredLevelDb;
+            minLevelDb = std::min(minLevelDb, r.measuredLevelDb);
+            maxLevelDb = std::max(maxLevelDb, r.measuredLevelDb);
+            levelsDb.push_back(r.measuredLevelDb);
+            lowTilts.push_back(r.lowBandDb - r.midBandDb);
+            highTilts.push_back(r.highBandDb - r.midBandDb);
             ++validCount;
         }
     }
 
     if (validCount == 0) return;
-    const float avgLevelDb = sumLevelDb / static_cast<float>(validCount);
+
+    auto computeMedian = [](std::vector<float>& vals) -> float {
+        if (vals.empty()) return 0.0f;
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        if (n % 2 == 1) return vals[n / 2];
+        return 0.5f * (vals[n / 2 - 1] + vals[n / 2]);
+    };
+
+    // Trim-down-first clip-safe loudness target:
+    // Prefer attenuating loud/close speakers (up to -12 dB) rather than over-boosting quiet speakers (> +3 dB)
+    // so small Bluetooth satellites never clip or pump the limiter while matching true acoustic SPL at the mic.
+    const float roomMedianDb = computeMedian(levelsDb);
+    const float targetLevelDb = std::max(std::min(roomMedianDb, minLevelDb + 3.0f), maxLevelDb - 12.0f);
+    const float targetLowTilt = computeMedian(lowTilts);
+    const float targetHighTilt = computeMedian(highTilts);
 
     for (auto& r : results) {
         if (!r.succeeded) {
             r.recommendedDelayMs = 0.0f;
             r.recommendedVolume = 1.0f;
+            r.recommendedLowTrimDb = 0.0f;
+            r.recommendedHighTrimDb = 0.0f;
             continue;
         }
         // Delay every faster device so all outputs arrive at the listener's ears at T = maxLatencyMs!
         r.recommendedDelayMs = std::clamp(std::round(maxLatencyMs - r.measuredLatencyMs), 0.0f, 500.0f);
 
-        // Gentle loudness matching trim (clamped to +/- 6 dB, volume 0.35 .. 1.35)
-        const float deltaDb = std::clamp(avgLevelDb - r.measuredLevelDb, -6.0f, 4.0f);
-        r.recommendedVolume = std::clamp(dsp::dbToLinear(deltaDb), 0.35f, 1.35f);
+        // Acoustic SPL leveling trim: up to -12 dB attenuation (0.25x) and up to +3 dB gentle boost (1.40x)
+        float deltaDb = std::clamp(targetLevelDb - r.measuredLevelDb, -12.0f, 3.0f);
+        if (std::abs(deltaDb) < 0.35f) deltaDb = 0.0f;
+        r.recommendedVolume = std::clamp(dsp::dbToLinear(deltaDb), 0.25f, 1.40f);
+
+        // Optional gentle 3-band timbre match towards room median tonal balance (clamped +/- 4 dB)
+        float lowTrim = std::clamp(targetLowTilt - (r.lowBandDb - r.midBandDb), -4.0f, 4.0f);
+        float highTrim = std::clamp(targetHighTilt - (r.highBandDb - r.midBandDb), -4.0f, 4.0f);
+        if (std::abs(lowTrim) < 0.3f) lowTrim = 0.0f;
+        if (std::abs(highTrim) < 0.3f) highTrim = 0.0f;
+        r.recommendedLowTrimDb = std::round(lowTrim * 10.0f) * 0.1f;
+        r.recommendedHighTrimDb = std::round(highTrim * 10.0f) * 0.1f;
     }
 }
 

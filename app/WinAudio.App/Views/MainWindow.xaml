@@ -157,6 +157,12 @@
                                 <TextBlock Text="Spatial &amp; Dynamics" VerticalAlignment="Center" />
                             </StackPanel>
                         </RadioButton>
+                        <RadioButton x:Name="NavSurroundRoom" Style="{StaticResource NavRailItem}" Checked="OnNavChecked" Tag="SurroundRoom">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE701;" FontFamily="Segoe MDL2 Assets" FontSize="15" Margin="0,0,10,0" VerticalAlignment="Center" />
+                                <TextBlock Text="Surround Room" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </RadioButton>
                         <RadioButton x:Name="NavOutputs" Style="{StaticResource NavRailItem}" Checked="OnNavChecked" Tag="Outputs">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="&#xE7F5;" FontFamily="Segoe MDL2 Assets" FontSize="15" Margin="0,0,10,0" VerticalAlignment="Center" />
@@ -658,6 +664,210 @@
                                         <Slider Minimum="20" Maximum="300" Value="{Binding MaximizerReleaseMs}" />
                                     </StackPanel>
                                 </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ==================== 3B. N-SPEAKER SURROUND ROOM ==================== -->
+                    <StackPanel x:Name="PanelSurroundRoom" Visibility="Collapsed">
+                        <!-- Top Command & Calibration Header -->
+                        <Border Style="{StaticResource FluentCard}" Margin="0,0,0,14" Padding="15">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Border Background="{StaticResource BgElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="14" Padding="10,4" Margin="0,0,10,0" VerticalAlignment="Center">
+                                            <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding OrbitTestEnabled}" Content="360° Orbit Test" FontSize="11.5" FontWeight="SemiBold"
+                                                      ToolTip="Rotates a soft spatial sound smoothly 360° around your speakers to verify surround placement." />
+                                        </Border>
+                                        <Button Content="Refresh Speakers" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0"
+                                                Click="OnRefreshSurroundRoomClick"
+                                                ToolTip="Re-syncs enabled, unmuted speakers from Outputs &amp; Multi-Device and Windows Audio." />
+                                        <Button Content="Calibrate Surround Room (Mic)" Style="{StaticResource AccentButton}"
+                                                IsEnabled="{Binding CanCalibrateSurroundRoom}" Click="OnRunSurroundRoomCalibrationClick"
+                                                ToolTip="Measures every connected, unmuted speaker via your microphone to align Sync Delay, SPL loudness, and 3-band timbre." />
+                                    </StackPanel>
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="N-Speaker Surround Room" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,14,0" />
+                                            <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding SurroundRoomEnabled}" Content="Enable N-Speaker Surround" FontWeight="SemiBold" Margin="0,0,12,0" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                            <Border Background="#1B2231" BorderBrush="#334155" BorderThickness="1" CornerRadius="5" Padding="8,2" Margin="0,0,8,0">
+                                                <TextBlock Text="{Binding MicStatusText}" FontSize="10.5" Foreground="#C4B5FD" />
+                                            </Border>
+                                            <Border Background="#132234" BorderBrush="#264568" BorderThickness="1" CornerRadius="5" Padding="8,2">
+                                                <TextBlock Text="{Binding SurroundSpeakerCountText}" FontSize="10.5" Foreground="#38BDF8" />
+                                            </Border>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DockPanel>
+                                <TextBlock Text="{Binding SurroundStatusText}" FontSize="11.5" Foreground="#CBD5E1" TextWrapping="Wrap" Margin="0,2,0,4" />
+                                <TextBlock Text="{Binding SurroundRoutingNote}" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Main Two-Column Room Radar + Inspector/Mixing -->
+                        <Grid Margin="0,0,0,14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="14" />
+                                <ColumnDefinition Width="335" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Left: Interactive 2D Room Radar Canvas -->
+                            <Border Grid.Column="0" Style="{StaticResource FluentCard}" Padding="14">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,10">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button Content="Circle" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="9,3" Margin="0,0,6,0" Click="OnApplyRoomPresetClick" Tag="Circle" />
+                                            <Button Content="Front + Rears" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="9,3" Margin="0,0,6,0" Click="OnApplyRoomPresetClick" Tag="FrontAndRears" />
+                                            <Button Content="Cinema 5.1" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="9,3" Margin="0,0,6,0" Click="OnApplyRoomPresetClick" Tag="Cinema51" />
+                                            <Button Content="Refresh" Style="{StaticResource SecondaryButton}" FontSize="11" Padding="9,3" Click="OnRefreshDevicesClick" />
+                                        </StackPanel>
+                                        <TextBlock Text="ROOM MAP — CLICK &amp; HOLD SPEAKER TO SOLO/LOCATE • DRAG AROUND MIC (SHIFT SNAPS 15°)" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" VerticalAlignment="Center" />
+                                    </DockPanel>
+
+                                    <controls:SurroundRoomCanvas x:Name="SurroundCanvas" Height="420" />
+
+                                    <!-- Legend -->
+                                    <WrapPanel Margin="0,10,0,0" HorizontalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Margin="8,2">
+                                            <Ellipse Width="9" Height="9" Fill="#7C3AED" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Mic / Listener (0,0)" FontSize="10.5" Foreground="#94A3B8" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="8,2">
+                                            <Ellipse Width="9" Height="9" Fill="#0EA5E9" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Point Mono" FontSize="10.5" Foreground="#94A3B8" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="8,2">
+                                            <Ellipse Width="9" Height="9" Fill="#10B981" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Stereo Pair (L/R)" FontSize="10.5" Foreground="#94A3B8" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="8,2">
+                                            <Ellipse Width="9" Height="9" Fill="#8B5CF6" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Small Satellite" FontSize="10.5" Foreground="#94A3B8" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="8,2">
+                                            <Ellipse Width="9" Height="9" Fill="#F59E0B" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Subwoofer (LFE)" FontSize="10.5" Foreground="#94A3B8" />
+                                        </StackPanel>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Right: Selected Speaker Inspector + Surround Field Mixing -->
+                            <StackPanel Grid.Column="2">
+                                <!-- Selected Speaker Inspector -->
+                                <Border Style="{StaticResource FluentCard}" Padding="14" Margin="0,0,0,12" IsEnabled="{Binding HasSelectedSurroundSpeaker}">
+                                    <StackPanel>
+                                        <TextBlock Text="SELECTED SPEAKER" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,6" />
+                                        <TextBlock Text="{Binding SelectedSurroundSpeaker.Name, FallbackValue='Click a speaker on the map'}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding SelectedSurroundSpeaker.TransportBadge, FallbackValue=''}" FontSize="11" Foreground="#38BDF8" Margin="0,1,0,10" />
+
+                                        <TextBlock Text="Speaker Acoustic Role" FontSize="11" Foreground="#94A3B8" Margin="0,0,0,4" />
+                                        <ComboBox SelectedIndex="{Binding SelectedSurroundSpeaker.RoleIndex}" Margin="0,0,0,10">
+                                            <ComboBoxItem Content="Point Mono (Single BT / Echo)" />
+                                            <ComboBoxItem Content="Stereo Pair (Desktop L/R / Soundbar)" />
+                                            <ComboBoxItem Content="Subwoofer (LFE Bass Only)" />
+                                            <ComboBoxItem Content="Small Satellite (High-Pass &gt;120 Hz)" />
+                                        </ComboBox>
+
+                                        <DockPanel>
+                                            <TextBlock Text="Azimuth Angle" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding SelectedSurroundSpeaker.AngleDeg, StringFormat={}{0:+0;-0;0}°, FallbackValue='0°'}" FontSize="11" Foreground="#38BDF8" FontWeight="SemiBold" />
+                                        </DockPanel>
+                                        <Slider Minimum="-180" Maximum="180" Value="{Binding SelectedSurroundSpeaker.AngleDeg}" Margin="0,0,0,8" />
+
+                                        <DockPanel>
+                                            <TextBlock Text="Distance from Mic" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding SelectedSurroundSpeaker.DistanceMeters, StringFormat={}{0:0.0} m, FallbackValue='1.6 m'}" FontSize="11" Foreground="#CBD5E1" />
+                                        </DockPanel>
+                                        <Slider Minimum="0.4" Maximum="4.0" Value="{Binding SelectedSurroundSpeaker.DistanceMeters}" Margin="0,0,0,10" />
+
+                                        <Border Background="#131B2A" BorderBrush="#26334A" BorderThickness="1" CornerRadius="6" Padding="9,7">
+                                            <StackPanel>
+                                                <TextBlock Text="VBAP SPATIAL STEM ALLOCATION" FontSize="9.5" FontWeight="Bold" Foreground="#64748B" />
+                                                <TextBlock Text="{Binding SelectedSurroundSpeaker.DominantStemsSummary, FallbackValue='Standby'}" FontSize="11" Foreground="#10B981" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Surround Mixing Parameters -->
+                                <Border Style="{StaticResource FluentCard}" Padding="14">
+                                    <StackPanel>
+                                        <TextBlock Text="SURROUND SOUNDSTAGE MIXING" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,8" />
+
+                                        <TextBlock Text="Source Upmix Mode" FontSize="11" Foreground="#94A3B8" Margin="0,0,0,4" />
+                                        <ComboBox SelectedIndex="{Binding SurroundUpmixModeIndex}" Margin="0,0,0,10">
+                                            <ComboBoxItem Content="Auto (Discrete 5.1/7.1 or Active Upmix)" />
+                                            <ComboBoxItem Content="Force Active Stereo → 7.1 Upmix" />
+                                            <ComboBoxItem Content="Discrete Multichannel Only" />
+                                        </ComboBox>
+
+                                        <DockPanel>
+                                            <TextBlock Text="Center Dialogue Focus" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding SurroundCenterFocusPercent, StringFormat={}{0:0}%}" FontSize="11" Foreground="#CBD5E1" />
+                                        </DockPanel>
+                                        <Slider Minimum="0" Maximum="150" Value="{Binding SurroundCenterFocusPercent}" Margin="0,0,0,6" />
+
+                                        <DockPanel>
+                                            <TextBlock Text="Surround Envelopment" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding SurroundEnvelopmentPercent, StringFormat={}{0:0}%}" FontSize="11" Foreground="#38BDF8" />
+                                        </DockPanel>
+                                        <Slider Minimum="0" Maximum="150" Value="{Binding SurroundEnvelopmentPercent}" Margin="0,0,0,6" />
+
+                                        <DockPanel>
+                                            <TextBlock Text="Rear Haas Precedence Delay" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding RearHaasDelayMs, StringFormat={}{0:0.0} ms}" FontSize="11" Foreground="#CBD5E1" />
+                                        </DockPanel>
+                                        <Slider Minimum="0" Maximum="25" Value="{Binding RearHaasDelayMs}" Margin="0,0,0,6" />
+
+                                        <DockPanel>
+                                            <TextBlock Text="LFE Subwoofer Crossover" FontSize="11" Foreground="#94A3B8" />
+                                            <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" Text="{Binding LfeCrossoverHz, StringFormat={}{0:0} Hz}" FontSize="11" Foreground="#CBD5E1" />
+                                        </DockPanel>
+                                        <Slider Minimum="60" Maximum="160" Value="{Binding LfeCrossoverHz}" Margin="0,0,0,8" />
+
+                                        <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding AutoBalanceSpeakerLevels}"
+                                                  Content="Auto-balance speaker volume levels (Mic)" FontSize="11.5" Margin="0,0,0,6"
+                                                  ToolTip="Trim louder/closer speakers down (up to -12 dB) and gently lift quieter speakers (up to +3 dB) so all speakers match equal loudness at the mic." />
+                                        <CheckBox Style="{StaticResource PillToggle}" IsChecked="{Binding ApplyTimbreMatchingEq}"
+                                                  Content="Apply calibrated 3-band timbre EQ" FontSize="11.5" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Active Room Speakers & Calibration Report -->
+                        <Border Style="{StaticResource FluentCard}" Padding="14">
+                            <StackPanel>
+                                <TextBlock Text="CONNECTED UNMUTED SPEAKERS &amp; ACOUSTIC CALIBRATION REPORT" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" Margin="0,0,0,8" />
+                                <ItemsControl ItemsSource="{Binding SurroundRoomSpeakers}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="#141C2B" BorderBrush="#26334A" BorderThickness="1" CornerRadius="7" Padding="11,8" Margin="0,0,0,6"
+                                                    Cursor="Hand" PreviewMouseLeftButtonDown="OnRoomSpeakerRowDown" PreviewMouseLeftButtonUp="OnRoomSpeakerRowUp" MouseLeave="OnRoomSpeakerRowLeave"
+                                                    ToolTip="Click &amp; hold to solo this speaker and locate it in your room.">
+                                                <DockPanel>
+                                                    <Border DockPanel.Dock="Right" Background="#1B263B" CornerRadius="5" Padding="8,3" VerticalAlignment="Center" Margin="10,0,0,0">
+                                                        <TextBlock Text="{Binding DominantStemsSummary}" FontSize="10.5" Foreground="#10B981" FontWeight="SemiBold" />
+                                                    </Border>
+                                                    <StackPanel>
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,8,0" />
+                                                            <Border Background="#1E293B" CornerRadius="4" Padding="6,1" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding RoleLabel}" FontSize="10" Foreground="#C4B5FD" />
+                                                            </Border>
+                                                            <TextBlock Text="{Binding PositionText}" FontSize="11" Foreground="#38BDF8" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding CalibrationSummary}" FontSize="10.5" Foreground="#94A3B8" Margin="0,3,0,0" />
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
                             </StackPanel>
                         </Border>
                     </StackPanel>

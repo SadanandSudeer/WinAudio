@@ -4,10 +4,12 @@
 #include "RingBuffer.h"
 #include "DriftResampler.h"
 #include "dsp/Equalizer.h"
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace winaudio::audio {
 
@@ -37,6 +39,7 @@ public:
         calibrationChirpTrigger_.store(true, std::memory_order_release);
     }
     bool isBluetooth() const noexcept { return isBluetooth_.load(std::memory_order_relaxed); }
+    bool usesSpatialMatrix() const noexcept { return useSpatialMatrix_.load(std::memory_order_acquire); }
     void setInputSampleRate(int32_t sampleRate) noexcept {
         if (sampleRate >= 8000) {
             inputSampleRate_.store(sampleRate, std::memory_order_release);
@@ -52,6 +55,9 @@ public:
         if (!running_.load(std::memory_order_relaxed)) return;
         ring_.write(interleavedStereo, numFrames);
     }
+
+    // Called from CaptureWorker audio thread when Surround Room is enabled (8-ch -> stereo VBAP dot-product)
+    void pushSpatial8Ch(const float* interleaved8Ch, uint32_t numFrames, int32_t captureSampleRate) noexcept;
 
     WaOutputTelemetry getTelemetry() const noexcept;
 
@@ -86,6 +92,16 @@ private:
     std::mutex eqMutex_;
     WaEqParams pendingEq_{};
     std::atomic<uint32_t> eqSeq_{ 0 };
+
+    // N-Speaker Surround Room spatial matrix & timbre-matching EQ (lock-free)
+    std::atomic<bool> useSpatialMatrix_{ false };
+    std::atomic<bool> highPassSatellite_{ false };
+    std::array<std::atomic<float>, WA_SPATIAL_CHANNELS> mixL_{};
+    std::array<std::atomic<float>, WA_SPATIAL_CHANNELS> mixR_{};
+    std::atomic<float> timbreLowDb_{ 0.0f };
+    std::atomic<float> timbreHighDb_{ 0.0f };
+    std::atomic<uint32_t> timbreSeq_{ 0 };
+    std::vector<float> spatialScratch_;
 
     // Telemetry atomics
     std::atomic<int32_t> state_{ WA_OUTPUT_IDLE };

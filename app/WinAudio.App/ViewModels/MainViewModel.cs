@@ -107,6 +107,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private double _masterVolumePercent = 50.0;
     private bool _isAllMuted;
     private readonly Dictionary<string, (bool hwMuted, bool workerMuted)> _preMuteAllStates = new(StringComparer.OrdinalIgnoreCase);
+    private SurroundSpeakerViewModel? _selectedSurroundSpeaker;
+    private string? _soloSpeakerDeviceId;
+    private readonly List<DeviceViewModel> _soloTempMutedLoopbackDevices = new();
+    private bool _orbitTestEnabled;
+    private string _surroundStatusText = "Hold/click any speaker on the map to solo it and locate it in your room, drag it relative to the Mic, then calibrate.";
 
     public AppConfig Config { get; private set; }
     public AudioProfile CurrentProfile { get; private set; }
@@ -115,6 +120,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<DeviceViewModel> Devices { get; } = new();
     public ObservableCollection<DeviceViewModel> PhysicalDevices { get; } = new();
     public ObservableCollection<DeviceViewModel> VirtualDevices { get; } = new();
+    public ObservableCollection<SurroundSpeakerViewModel> SurroundRoomSpeakers { get; } = new();
     public ObservableCollection<GraphicBandItem> Eq10Bands { get; } = new();
     public ObservableCollection<GraphicBandItem> Eq31Bands { get; } = new();
     public ObservableCollection<AppProfileRule> AppRules { get; } = new();
@@ -124,6 +130,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public event Action<AudioProfile, float[]?, float[]?>? EqVisualsUpdated;
     public event Action<float[]>? SpectrumUpdated;
+    public event Action<float[]?, float, bool, bool, bool>? SurroundTelemetryUpdated;
+    public event Action? SurroundSpeakersChanged;
     public event Action? TrayRefreshRequested;
 
     public MainViewModel(AudioControllerService engine, PresetStore store, GlobalHotkeyService hotkeys)
@@ -314,8 +322,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _engine.Start(Config.PreferredVirtualSinkId, Config.PreferVirtualSink, Config.BufferLatencyMs);
         RoutingMode = _engine.GetRoutingMode();
         SyncDirectLoopbackDeviceStates();
+        SyncSurroundRoomSpeakers();
         PushDspToEngine();
-        ApplyOutputsToEngine();
+        RecomputeAndPushSurroundRoom(persist: false);
         NotifyTray();
     }
 
@@ -414,9 +423,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                         vm.HardwareMuted = vm.Mute;
                         vm.HardwareBalance = vm.Balance;
                         _engine.SetEndpointVolume(vm.Id, vm.HardwareVolume, vm.HardwareMuted, vm.HardwareBalance);
+                        if (e.PropertyName == nameof(DeviceViewModel.Mute))
+                        {
+                            SyncSurroundRoomSpeakers();
+                        }
                         return;
                     }
-                    ApplyOutputsToEngine();
+                    if (e.PropertyName == nameof(DeviceViewModel.Mute))
+                    {
+                        SyncSurroundRoomSpeakers();
+                    }
+                    else
+                    {
+                        ApplyOutputsToEngine();
+                    }
                     PersistOutputSlots();
                 }
                 else if (e.PropertyName is nameof(DeviceViewModel.IsMultiEnabled))
@@ -424,9 +444,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     if (vm.IsDirectLoopbackSource)
                     {
                         vm.Mute = !vm.IsMultiEnabled;
+                        SyncSurroundRoomSpeakers();
+                        PersistOutputSlots();
                         return;
                     }
-                    ApplyOutputsToEngine();
+                    SyncSurroundRoomSpeakers();
                     PersistOutputSlots();
                     OnPropertyChanged(nameof(CanCalibrateNow));
 
@@ -462,6 +484,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         SyncDirectLoopbackDeviceStates();
         RefreshMicrophoneStatus();
+        SyncSurroundRoomSpeakers();
 
         OnPropertyChanged(nameof(HasVirtualSink));
         OnPropertyChanged(nameof(PrimaryDeviceName));
@@ -504,7 +527,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public void ApplyOutputsToEngine()
     {
         IEnumerable<DeviceViewModel> targets;
-        if (Config.MultiDeviceEnabled)
+        Dictionary<string, SpatialSlotRouting>? spatialMap = null;
+
+        if (Config.SurroundRoom.Enabled && SurroundRoomSpeakers.Count > 0)
+        {
+            // Route every enabled, connected, unmuted room speaker through its VBAP matrix
+            spatialMap = new Dictionary<string, SpatialSlotRouting>(StringComparer.OrdinalIgnoreCase);
+            var roomDevs = new List<DeviceViewModel>();
+            foreach (var spk in SurroundRoomSpeakers)
+            {
+                roomDevs.Add(spk.Device);
+                spatialMap[spk.DeviceId] = new SpatialSlotRouting
+                {
+                    UseSpatialMatrix = true,
+                    HighPassSatellite = spk.HighPassSatellite,
+                    MixL = (float[])spk.MixL.Clone(),
+                    MixR = (float[])spk.MixR.Clone(),
+                    TimbreLowDb = Config.SurroundRoom.ApplyTimbreMatchingEq ? spk.TimbreLowDb : 0f,
+                    TimbreHighDb = Config.SurroundRoom.ApplyTimbreMatchingEq ? spk.TimbreHighDb : 0f
+                };
+            }
+            targets = roomDevs;
+        }
+        else if (Config.MultiDeviceEnabled || !string.IsNullOrWhiteSpace(_soloSpeakerDeviceId))
         {
             targets = PhysicalDevices.Where(d => d.IsMultiEnabled);
         }
@@ -516,7 +561,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             targets = single != null ? new[] { single } : Array.Empty<DeviceViewModel>();
         }
 
-        _engine.ConfigureOutputs(targets, Presets);
+        _engine.ConfigureOutputs(targets, Presets, spatialMap, _soloSpeakerDeviceId);
         OnPropertyChanged(nameof(ActiveOutputSummary));
         NotifyTray();
     }
@@ -672,7 +717,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         ActiveAutoProfileStatus = "Reset to Defaults";
         _activeSection = "Settings";
         _testToneEnabled = false;
+        _orbitTestEnabled = false;
+        EndSpeakerSolo();
         _engine.SetTestTone(false);
+        _engine.SetSurroundRoomConfig(Config.SurroundRoom.ToNative(false));
+        _surroundStatusText = "Surround Room reset to defaults. Position your unmuted speakers around the Mic to begin.";
 
         SyncBandsFromProfile();
 
@@ -814,7 +863,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         _suppressPush = false;
-        ApplyOutputsToEngine();
+        SyncSurroundRoomSpeakers();
 
         OnPropertyChanged(nameof(IsAllMuted));
         OnPropertyChanged(nameof(MuteAllIcon));
@@ -897,7 +946,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     dev.SyncDelayMs = Math.Clamp(r.RecommendedDelayMs, 0f, 500f);
                     if (Config.CalibrateVolumeLevel)
                     {
-                        dev.Volume = Math.Clamp(r.RecommendedVolume, 0.35f, 1.35f);
+                        dev.Volume = Math.Clamp(r.RecommendedVolume, 0.25f, 1.40f);
                     }
                     summaryParts.Add($"{dev.Name}: +{dev.SyncDelayMs:0}ms");
                 }
@@ -999,6 +1048,38 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SpectrumUpdated?.Invoke(t.SpectrumDb);
         }
 
+        // Update live per-speaker acoustic energy & Surround Room radar telemetry
+        if (SurroundRoomSpeakers.Count > 0)
+        {
+            var spatialDb = t.SpatialChannelDb;
+            bool srOn = Config.SurroundRoom.Enabled;
+            float fallbackLin = MathF.Pow(10f, Math.Max(t.OutputPeakDbL, t.OutputPeakDbR) / 20f);
+
+            foreach (var spk in SurroundRoomSpeakers)
+            {
+                float energy01;
+                if (srOn && spatialDb != null && spatialDb.Length == EngineNative.SpatialChannels)
+                {
+                    float sumPow = 0f;
+                    for (int c = 0; c < EngineNative.SpatialChannels; c++)
+                    {
+                        float stemLin = spatialDb[c] <= -85f ? 0f : MathF.Pow(10f, spatialDb[c] / 20f);
+                        float g = MathF.Sqrt(0.5f * (spk.MixL[c] * spk.MixL[c] + spk.MixR[c] * spk.MixR[c]));
+                        sumPow += (stemLin * g) * (stemLin * g);
+                    }
+                    float db = sumPow <= 1e-8f ? -90f : 10f * MathF.Log10(sumPow);
+                    energy01 = Math.Clamp((db + 54f) / 48f, 0f, 1f);
+                }
+                else
+                {
+                    float db = fallbackLin <= 1e-5f ? -90f : 20f * MathF.Log10(fallbackLin);
+                    energy01 = Math.Clamp((db + 54f) / 48f, 0f, 1f);
+                }
+                spk.LiveEnergy01 = spk.LiveEnergy01 * 0.55f + energy01 * 0.45f;
+            }
+        }
+        SurroundTelemetryUpdated?.Invoke(t.SpatialChannelDb, t.OrbitAngleDeg, _orbitTestEnabled, Config.SurroundRoom.Enabled, HasMicrophone);
+
         // Update per-device drift/buffer telemetry on Multi-Device cards
         if (t.Outputs != null)
         {
@@ -1064,6 +1145,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         get
         {
+            if (Config.SurroundRoom.Enabled && SurroundRoomSpeakers.Count > 0)
+            {
+                return $"Surround Room ({SurroundRoomSpeakers.Count} Speakers)";
+            }
             int count = PhysicalDevices.Count(d => d.IsMultiEnabled);
             return Config.MultiDeviceEnabled && count > 1
                 ? $"Multi-Out ({count} Devices)"
@@ -1140,7 +1225,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool HasMicrophone
     {
         get => _hasMicrophone;
-        private set { if (_hasMicrophone != value) { _hasMicrophone = value; OnPropertyChanged(); OnPropertyChanged(nameof(MicStatusText)); OnPropertyChanged(nameof(CanCalibrateNow)); } }
+        private set { if (_hasMicrophone != value) { _hasMicrophone = value; OnPropertyChanged(); OnPropertyChanged(nameof(MicStatusText)); OnPropertyChanged(nameof(CanCalibrateNow)); OnPropertyChanged(nameof(CanCalibrateSurroundRoom)); } }
     }
 
     public string MicrophoneName
@@ -1156,7 +1241,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool IsCalibrating
     {
         get => _isCalibrating;
-        private set { if (_isCalibrating != value) { _isCalibrating = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanCalibrateNow)); } }
+        private set { if (_isCalibrating != value) { _isCalibrating = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanCalibrateNow)); OnPropertyChanged(nameof(CanCalibrateSurroundRoom)); } }
     }
 
     public string CalibrationStatusText
@@ -1178,6 +1263,540 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public bool CanCalibrateNow => HasMicrophone && !IsCalibrating && PhysicalDevices.Count(d => d.IsMultiEnabled || d.IsDirectLoopbackSource) >= 2;
+
+    // ==================== N-SPEAKER SURROUND ROOM ====================
+    // Shows only speakers that are connected, enabled in Outputs & Multi-Device, and unmuted.
+    public static bool IsSpeakerUnmutedForRoom(DeviceViewModel d) =>
+        d.IsMultiEnabled && !d.Mute && !d.HardwareMuted;
+
+    public string? SoloSpeakerDeviceId => _soloSpeakerDeviceId;
+
+    public void StartSpeakerSolo(SurroundSpeakerViewModel? spk)
+    {
+        if (spk == null) return;
+        if (string.Equals(_soloSpeakerDeviceId, spk.DeviceId, StringComparison.OrdinalIgnoreCase)) return;
+
+        // Cleanly restore any previous solo first
+        if (_soloSpeakerDeviceId != null) EndSpeakerSolo();
+
+        _soloSpeakerDeviceId = spk.DeviceId;
+        _soloTempMutedLoopbackDevices.Clear();
+
+        // Temporarily mute any Direct Loopback source endpoint that is NOT the clicked speaker
+        foreach (var d in PhysicalDevices)
+        {
+            if (d.IsDirectLoopbackSource &&
+                !d.Id.Equals(_soloSpeakerDeviceId, StringComparison.OrdinalIgnoreCase) &&
+                !d.HardwareMuted)
+            {
+                _engine.SetEndpointVolume(d.Id, d.HardwareVolume, true, d.HardwareBalance);
+                _soloTempMutedLoopbackDevices.Add(d);
+            }
+        }
+
+        ApplyOutputsToEngine();
+        OnPropertyChanged(nameof(SoloSpeakerDeviceId));
+        SurroundStatusText = $"Soloing {spk.ShortName} — all other speakers temporarily muted while holding.";
+    }
+
+    public void EndSpeakerSolo()
+    {
+        if (_soloSpeakerDeviceId == null && _soloTempMutedLoopbackDevices.Count == 0) return;
+
+        foreach (var d in _soloTempMutedLoopbackDevices)
+        {
+            _engine.SetEndpointVolume(d.Id, d.HardwareVolume, d.HardwareMuted, d.HardwareBalance);
+        }
+        _soloTempMutedLoopbackDevices.Clear();
+
+        _soloSpeakerDeviceId = null;
+        ApplyOutputsToEngine();
+        OnPropertyChanged(nameof(SoloSpeakerDeviceId));
+        SurroundStatusText = "All active room speakers restored. Click & hold any speaker to locate it, drag to reposition.";
+    }
+
+    public bool SurroundRoomEnabled
+    {
+        get => Config.SurroundRoom.Enabled;
+        set
+        {
+            if (Config.SurroundRoom.Enabled != value)
+            {
+                Config.SurroundRoom.Enabled = value;
+                if (value && !Config.MultiDeviceEnabled && SurroundRoomSpeakers.Count >= 2)
+                {
+                    Config.MultiDeviceEnabled = true;
+                    OnPropertyChanged(nameof(MultiDeviceEnabled));
+                }
+                if (!value && _orbitTestEnabled)
+                {
+                    _orbitTestEnabled = false;
+                    OnPropertyChanged(nameof(OrbitTestEnabled));
+                }
+                RecomputeAndPushSurroundRoom(persist: true);
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(ActiveOutputSummary));
+                OnPropertyChanged(nameof(SurroundRoutingNote));
+                NotifyTray();
+            }
+        }
+    }
+
+    public bool OrbitTestEnabled
+    {
+        get => _orbitTestEnabled;
+        set
+        {
+            if (_orbitTestEnabled != value)
+            {
+                _orbitTestEnabled = value;
+                if (value && !Config.SurroundRoom.Enabled)
+                {
+                    SurroundRoomEnabled = true;
+                }
+                else
+                {
+                    _engine.SetSurroundRoomConfig(Config.SurroundRoom.ToNative(_orbitTestEnabled));
+                }
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public int SurroundUpmixModeIndex
+    {
+        get => (int)Config.SurroundRoom.UpmixMode;
+        set
+        {
+            var next = (WaUpmixMode)Math.Clamp(value, 0, 2);
+            if (Config.SurroundRoom.UpmixMode != next)
+            {
+                Config.SurroundRoom.UpmixMode = next;
+                OnPropertyChanged();
+                PushSurroundConfigOnly();
+            }
+        }
+    }
+
+    public double SurroundCenterFocusPercent
+    {
+        get => Config.SurroundRoom.CenterFocus * 100.0;
+        set
+        {
+            float v = (float)Math.Clamp(value / 100.0, 0.0, 1.5);
+            if (Math.Abs(Config.SurroundRoom.CenterFocus - v) > 0.005f)
+            {
+                Config.SurroundRoom.CenterFocus = v;
+                OnPropertyChanged();
+                PushSurroundConfigOnly();
+            }
+        }
+    }
+
+    public double SurroundEnvelopmentPercent
+    {
+        get => Config.SurroundRoom.SurroundWidth * 100.0;
+        set
+        {
+            float v = (float)Math.Clamp(value / 100.0, 0.0, 1.5);
+            if (Math.Abs(Config.SurroundRoom.SurroundWidth - v) > 0.005f)
+            {
+                Config.SurroundRoom.SurroundWidth = v;
+                OnPropertyChanged();
+                PushSurroundConfigOnly();
+            }
+        }
+    }
+
+    public double RearHaasDelayMs
+    {
+        get => Config.SurroundRoom.RearHaasDelayMs;
+        set
+        {
+            float v = (float)Math.Clamp(value, 0.0, 25.0);
+            if (Math.Abs(Config.SurroundRoom.RearHaasDelayMs - v) > 0.05f)
+            {
+                Config.SurroundRoom.RearHaasDelayMs = v;
+                OnPropertyChanged();
+                PushSurroundConfigOnly();
+            }
+        }
+    }
+
+    public double LfeCrossoverHz
+    {
+        get => Config.SurroundRoom.LfeCrossoverHz;
+        set
+        {
+            float v = (float)Math.Clamp(value, 60.0, 160.0);
+            if (Math.Abs(Config.SurroundRoom.LfeCrossoverHz - v) > 0.5f)
+            {
+                Config.SurroundRoom.LfeCrossoverHz = v;
+                OnPropertyChanged();
+                PushSurroundConfigOnly();
+            }
+        }
+    }
+
+    public bool AutoBalanceSpeakerLevels
+    {
+        get => Config.SurroundRoom.AutoBalanceSpeakerLevels;
+        set
+        {
+            if (Config.SurroundRoom.AutoBalanceSpeakerLevels != value)
+            {
+                Config.SurroundRoom.AutoBalanceSpeakerLevels = value;
+                OnPropertyChanged();
+                SaveConfigSafe();
+            }
+        }
+    }
+
+    public bool ApplyTimbreMatchingEq
+    {
+        get => Config.SurroundRoom.ApplyTimbreMatchingEq;
+        set
+        {
+            if (Config.SurroundRoom.ApplyTimbreMatchingEq != value)
+            {
+                Config.SurroundRoom.ApplyTimbreMatchingEq = value;
+                OnPropertyChanged();
+                RecomputeAndPushSurroundRoom(persist: true);
+            }
+        }
+    }
+
+    public SurroundSpeakerViewModel? SelectedSurroundSpeaker
+    {
+        get => _selectedSurroundSpeaker;
+        set
+        {
+            if (ReferenceEquals(_selectedSurroundSpeaker, value)) return;
+            if (_selectedSurroundSpeaker != null) _selectedSurroundSpeaker.IsSelected = false;
+            _selectedSurroundSpeaker = value;
+            if (_selectedSurroundSpeaker != null) _selectedSurroundSpeaker.IsSelected = true;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasSelectedSurroundSpeaker));
+            SurroundSpeakersChanged?.Invoke();
+        }
+    }
+
+    public bool HasSelectedSurroundSpeaker => _selectedSurroundSpeaker != null;
+    public bool CanCalibrateSurroundRoom => HasMicrophone && !IsCalibrating && SurroundRoomSpeakers.Count >= 2;
+    public string SurroundSpeakerCountText => $"{SurroundRoomSpeakers.Count} Enabled Unmuted Speaker{(SurroundRoomSpeakers.Count == 1 ? "" : "s")} in Room";
+    public string SurroundStatusText { get => _surroundStatusText; private set { if (_surroundStatusText != value) { _surroundStatusText = value; OnPropertyChanged(); } } }
+
+    public string SurroundRoutingNote => RoutingMode == WaRoutingMode.DirectLoopback
+        ? "Direct Loopback Mode: Your Windows Default speaker plays Front stereo directly while all other room speakers receive full VBAP spatial stems & Sync Delay. Install VB-CABLE in Settings for independent VBAP + Sync Delay on every speaker including Default."
+        : "Full Virtual Sink Mode: Every unmuted speaker in the room receives independent 8-channel VBAP spatial panning, Sync Delay, loudness leveling, and timbre-matching EQ.";
+
+    private void PushSurroundConfigOnly()
+    {
+        _engine.SetSurroundRoomConfig(Config.SurroundRoom.ToNative(_orbitTestEnabled));
+        ScheduleSessionSave();
+    }
+
+    public void RefreshSurroundRoomState()
+    {
+        EndSpeakerSolo();
+        SyncDirectLoopbackDeviceStates();
+        SyncSurroundRoomSpeakers();
+    }
+
+    public void SyncSurroundRoomSpeakers()
+    {
+        string? prevSelectedId = _selectedSurroundSpeaker?.DeviceId;
+        var savedById = Config.SurroundRoom.Speakers.ToDictionary(s => s.DeviceId, StringComparer.OrdinalIgnoreCase);
+
+        // Preserve any unsaved in-memory edits before rebuilding
+        foreach (var existing in SurroundRoomSpeakers)
+        {
+            savedById[existing.DeviceId] = existing.ToSavedModel();
+        }
+
+        var unmuted = PhysicalDevices
+            .Where(IsSpeakerUnmutedForRoom)
+            .Take(EngineNative.MaxOutputSlots)
+            .ToList();
+
+        SurroundRoomSpeakers.Clear();
+        float[] defaultAngles = GetDefaultCircleAngles(unmuted.Count);
+
+        for (int i = 0; i < unmuted.Count; i++)
+        {
+            var dev = unmuted[i];
+            var vm = new SurroundSpeakerViewModel(dev);
+            if (savedById.TryGetValue(dev.Id, out var saved))
+            {
+                vm.AngleDeg = saved.AngleDeg;
+                vm.DistanceMeters = saved.DistanceMeters;
+                vm.Role = saved.Role;
+                vm.CalibratedLatencyMs = saved.CalibratedLatencyMs;
+                vm.CalibratedSplDb = saved.CalibratedSplDb;
+                vm.CalibratedLevelTrimDb = saved.CalibratedLevelTrimDb;
+                vm.TimbreLowDb = saved.TimbreLowDb;
+                vm.TimbreHighDb = saved.TimbreHighDb;
+                vm.LastConfidence = saved.LastConfidence;
+                vm.HasCalibration = saved.HasCalibration;
+            }
+            else
+            {
+                vm.AngleDeg = defaultAngles[i];
+                vm.DistanceMeters = 1.6f;
+                vm.Role = (dev.IsDefault && dev.Transport is WaDeviceTransport.WiredSpeakers or WaDeviceTransport.Hdmi && dev.Channels >= 2)
+                    ? WaSpeakerRole.StereoPair
+                    : WaSpeakerRole.PointMono;
+            }
+
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (_suppressPush) return;
+                if (e.PropertyName is nameof(SurroundSpeakerViewModel.AngleDeg) or
+                    nameof(SurroundSpeakerViewModel.DistanceMeters) or
+                    nameof(SurroundSpeakerViewModel.Role) or
+                    nameof(SurroundSpeakerViewModel.TimbreLowDb) or
+                    nameof(SurroundSpeakerViewModel.TimbreHighDb))
+                {
+                    RecomputeAndPushSurroundRoom(persist: true);
+                    SurroundSpeakersChanged?.Invoke();
+                }
+            };
+
+            SurroundRoomSpeakers.Add(vm);
+        }
+
+        SelectedSurroundSpeaker = SurroundRoomSpeakers.FirstOrDefault(s => s.DeviceId.Equals(prevSelectedId, StringComparison.OrdinalIgnoreCase))
+                               ?? SurroundRoomSpeakers.FirstOrDefault();
+
+        RecomputeAndPushSurroundRoom(persist: false);
+        OnPropertyChanged(nameof(SurroundSpeakerCountText));
+        OnPropertyChanged(nameof(CanCalibrateSurroundRoom));
+        OnPropertyChanged(nameof(SurroundRoutingNote));
+        SurroundSpeakersChanged?.Invoke();
+    }
+
+    public static float[] GetDefaultCircleAngles(int count) => count switch
+    {
+        <= 0 => Array.Empty<float>(),
+        1 => new[] { 0f },
+        2 => new[] { -35f, 35f },
+        3 => new[] { 0f, -120f, 120f },
+        4 => new[] { -35f, 35f, -130f, 130f },
+        5 => new[] { 0f, -35f, 35f, -120f, 120f },
+        6 => new[] { 0f, -35f, 35f, -110f, 110f, 180f },
+        7 => new[] { 0f, -30f, 30f, -90f, 90f, -140f, 140f },
+        _ => new[] { 0f, -30f, 30f, -90f, 90f, -135f, 135f, 180f }
+    };
+
+    public void HandleRoomSpeakerDrag(SurroundSpeakerViewModel spk, float angleDeg, float distanceMeters)
+    {
+        _suppressPush = true;
+        spk.AngleDeg = angleDeg;
+        spk.DistanceMeters = distanceMeters;
+        _suppressPush = false;
+        RecomputeAndPushSurroundRoom(persist: false);
+    }
+
+    public void HandleRoomSpeakerDragCompleted()
+    {
+        PersistSurroundRoomPositions();
+        ScheduleSessionSave();
+    }
+
+    public void ApplyRoomLayoutPreset(string presetKey)
+    {
+        int n = SurroundRoomSpeakers.Count;
+        if (n == 0) return;
+
+        _suppressPush = true;
+        switch (presetKey)
+        {
+            case "Circle":
+                for (int i = 0; i < n; i++)
+                {
+                    float a = SurroundSpeakerViewModel.NormalizeAngleDeg(i * (360f / n));
+                    SurroundRoomSpeakers[i].AngleDeg = a;
+                    SurroundRoomSpeakers[i].DistanceMeters = 1.8f;
+                }
+                break;
+
+            case "FrontAndRears":
+                // Put default/first speaker at Front (0° Stereo Pair) and fan remaining speakers behind listener
+                SurroundRoomSpeakers[0].AngleDeg = 0f;
+                SurroundRoomSpeakers[0].DistanceMeters = 1.5f;
+                SurroundRoomSpeakers[0].Role = WaSpeakerRole.StereoPair;
+                int rears = n - 1;
+                for (int i = 0; i < rears; i++)
+                {
+                    float a = rears == 1
+                        ? 180f
+                        : -120f + (240f * i / Math.Max(1, rears - 1));
+                    SurroundRoomSpeakers[i + 1].AngleDeg = SurroundSpeakerViewModel.NormalizeAngleDeg(a);
+                    SurroundRoomSpeakers[i + 1].DistanceMeters = 2.0f;
+                    SurroundRoomSpeakers[i + 1].Role = WaSpeakerRole.PointMono;
+                }
+                break;
+
+            case "Cinema51":
+            default:
+                float[] itu = { -30f, 30f, 0f, -110f, 110f, -145f, 145f, 180f };
+                for (int i = 0; i < n; i++)
+                {
+                    SurroundRoomSpeakers[i].AngleDeg = itu[i % itu.Length];
+                    SurroundRoomSpeakers[i].DistanceMeters = 2.0f;
+                    SurroundRoomSpeakers[i].Role = WaSpeakerRole.PointMono;
+                }
+                break;
+        }
+        _suppressPush = false;
+
+        RecomputeAndPushSurroundRoom(persist: true);
+        SurroundSpeakersChanged?.Invoke();
+    }
+
+    public void RecomputeAndPushSurroundRoom(bool persist)
+    {
+        if (SurroundRoomSpeakers.Count > 0)
+        {
+            var entries = new WaSpeakerLayoutEntry[SurroundRoomSpeakers.Count];
+            for (int i = 0; i < SurroundRoomSpeakers.Count; i++)
+            {
+                var s = SurroundRoomSpeakers[i];
+                entries[i] = new WaSpeakerLayoutEntry
+                {
+                    DeviceId = s.DeviceId,
+                    AngleDeg = s.AngleDeg,
+                    DistanceMeters = s.DistanceMeters,
+                    Role = (int)s.Role,
+                    Enabled = 1
+                };
+            }
+            var matrices = _engine.ComputeVbapMatrices(entries);
+            for (int i = 0; i < Math.Min(matrices.Length, SurroundRoomSpeakers.Count); i++)
+            {
+                SurroundRoomSpeakers[i].ApplyVbapMatrix(matrices[i]);
+            }
+        }
+
+        _engine.SetSurroundRoomConfig(Config.SurroundRoom.ToNative(_orbitTestEnabled));
+        ApplyOutputsToEngine();
+
+        if (persist)
+        {
+            PersistSurroundRoomPositions();
+            ScheduleSessionSave();
+        }
+    }
+
+    private void PersistSurroundRoomPositions()
+    {
+        var byId = Config.SurroundRoom.Speakers.ToDictionary(s => s.DeviceId, StringComparer.OrdinalIgnoreCase);
+        foreach (var s in SurroundRoomSpeakers)
+        {
+            byId[s.DeviceId] = s.ToSavedModel();
+        }
+        Config.SurroundRoom.Speakers = byId.Values.ToList();
+    }
+
+    public async Task RunSurroundRoomCalibrationAsync()
+    {
+        RefreshMicrophoneStatus();
+        if (!HasMicrophone)
+        {
+            SurroundStatusText = "Calibration unavailable: no active physical microphone detected.";
+            return;
+        }
+        if (_isCalibrating) return;
+        if (SurroundRoomSpeakers.Count < 2)
+        {
+            SurroundStatusText = "Connect and unmute at least 2 speakers to calibrate the Surround Room.";
+            return;
+        }
+
+        bool wasOrbit = _orbitTestEnabled;
+        if (wasOrbit) OrbitTestEnabled = false;
+
+        IsCalibrating = true;
+        OnPropertyChanged(nameof(CanCalibrateSurroundRoom));
+        SurroundStatusText = $"Sending acoustic calibration chirps to {SurroundRoomSpeakers.Count} speakers via {MicrophoneName}... Please keep the room quiet (~{SurroundRoomSpeakers.Count}s).";
+
+        try
+        {
+            var ids = SurroundRoomSpeakers.Select(s => s.DeviceId).ToList();
+            var results = await _engine.RunMicCalibrationAsync(ids);
+
+            int okCount = results.Count(r => r.Succeeded != 0);
+            if (okCount < 2)
+            {
+                SurroundStatusText = $"Mic only heard {okCount}/{SurroundRoomSpeakers.Count} speakers clearly. Turn speakers up or move {MicrophoneName} to your listening seat and retry.";
+                return;
+            }
+
+            var parts = new List<string>();
+            bool levelBalanceOn = Config.SurroundRoom.AutoBalanceSpeakerLevels;
+            bool anyHwVolumeChanged = false;
+            _suppressPush = true;
+            foreach (var r in results)
+            {
+                var spk = SurroundRoomSpeakers.FirstOrDefault(s => s.DeviceId.Equals(r.DeviceId, StringComparison.OrdinalIgnoreCase));
+                if (spk == null) continue;
+
+                if (r.Succeeded == 0)
+                {
+                    parts.Add($"{spk.ShortName}: not heard");
+                    continue;
+                }
+
+                float clampedVol = Math.Clamp(r.RecommendedVolume, 0.25f, 1.40f);
+                float trimDb = MathF.Round(20f * MathF.Log10(clampedVol), 1);
+
+                spk.CalibratedLatencyMs = r.MeasuredLatencyMs;
+                spk.CalibratedSplDb = r.MeasuredLevelDb;
+                spk.CalibratedLevelTrimDb = levelBalanceOn ? trimDb : 0f;
+                spk.LastConfidence = r.Confidence;
+                spk.TimbreLowDb = r.RecommendedLowTrimDb;
+                spk.TimbreHighDb = r.RecommendedHighTrimDb;
+                spk.HasCalibration = true;
+
+                if (!spk.Device.IsDirectLoopbackSource)
+                {
+                    spk.Device.SyncDelayMs = Math.Clamp(r.RecommendedDelayMs, 0f, 500f);
+                    if (levelBalanceOn)
+                    {
+                        spk.Device.Volume = clampedVol;
+                    }
+                }
+                else if (levelBalanceOn && Math.Abs(trimDb) >= 0.4f)
+                {
+                    // Also level-match the Windows Default speaker in Direct Loopback mode via Core Audio endpoint volume
+                    float baseHw = Math.Clamp(spk.Device.HardwareVolume, 0.10f, 1.0f);
+                    float newHw = Math.Clamp(baseHw * MathF.Pow(10f, trimDb / 30f), 0.10f, 1.0f);
+                    spk.Device.HardwareVolume = newHw;
+                    _engine.SetEndpointVolume(spk.Device.Id, newHw, spk.Device.HardwareMuted, spk.Device.HardwareBalance);
+                    spk.Device.SetVolumeMuteBalanceSilent(newHw, spk.Device.HardwareMuted, spk.Device.HardwareBalance);
+                    anyHwVolumeChanged = true;
+                }
+
+                string lvlTag = levelBalanceOn ? $", {trimDb:+0.0;-0.0;0.0}dB ({spk.Device.VolumePercentText})" : "";
+                parts.Add($"{spk.ShortName} (+{spk.Device.SyncDelayMs:0}ms{lvlTag})");
+            }
+            _suppressPush = false;
+
+            if (anyHwVolumeChanged)
+            {
+                SyncDirectLoopbackDeviceStates();
+            }
+            RecomputeAndPushSurroundRoom(persist: true);
+            PersistOutputSlots();
+            SurroundStatusText = $"Surround Room Calibrated ({okCount}/{SurroundRoomSpeakers.Count} speakers aligned to Mic)! {string.Join("  |  ", parts)}";
+        }
+        finally
+        {
+            IsCalibrating = false;
+            OnPropertyChanged(nameof(CanCalibrateSurroundRoom));
+            SurroundSpeakersChanged?.Invoke();
+        }
+    }
 
     public bool TestToneEnabled
     {
@@ -1293,7 +1912,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _saveDebounceTimer.Stop();
         _telemetryTimer.Stop();
         _autoProfileTimer.Stop();
+        EndSpeakerSolo();
         PersistOutputSlots();
+        PersistSurroundRoomPositions();
         SaveConfigSafe();
         _hotkeys.Dispose();
         _engine.Dispose();

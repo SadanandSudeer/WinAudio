@@ -100,11 +100,16 @@ public sealed class AudioControllerService : IDisposable
         return EngineNative.wa_set_endpoint_volume(_handle, deviceId, Math.Clamp(volume01, 0f, 1f), muted ? 1 : 0, Math.Clamp(balance, -1f, 1f)) != 0;
     }
 
-    public bool ConfigureOutputs(IEnumerable<DeviceViewModel> enabledDevices, IReadOnlyList<AudioProfile> allPresets)
+    public bool ConfigureOutputs(
+        IEnumerable<DeviceViewModel> enabledDevices,
+        IReadOnlyList<AudioProfile> allPresets,
+        IReadOnlyDictionary<string, SpatialSlotRouting>? spatialRouting = null,
+        string? soloDeviceId = null)
     {
         if (_handle == IntPtr.Zero) return false;
         var list = enabledDevices.Where(d => d.IsMultiEnabled).Take(EngineNative.MaxOutputSlots).ToList();
         var slots = new WaOutputSlotConfig[list.Count];
+        bool hasSolo = !string.IsNullOrWhiteSpace(soloDeviceId);
 
         for (int i = 0; i < list.Count; i++)
         {
@@ -113,20 +118,60 @@ public sealed class AudioControllerService : IDisposable
                 ? null
                 : allPresets.FirstOrDefault(p => p.Id == d.CustomEqProfileId);
 
+            bool isSoloTarget = hasSolo && d.Id.Equals(soloDeviceId, StringComparison.OrdinalIgnoreCase);
+            bool tempMutedBySolo = hasSolo && !isSoloTarget;
+
+            SpatialSlotRouting? sr = null;
+            if (!isSoloTarget)
+            {
+                spatialRouting?.TryGetValue(d.Id, out sr);
+            }
+
+            var mixL = new float[EngineNative.SpatialChannels];
+            var mixR = new float[EngineNative.SpatialChannels];
+            if (sr != null && sr.UseSpatialMatrix)
+            {
+                Array.Copy(sr.MixL, mixL, Math.Min(mixL.Length, sr.MixL.Length));
+                Array.Copy(sr.MixR, mixR, Math.Min(mixR.Length, sr.MixR.Length));
+            }
+
             slots[i] = new WaOutputSlotConfig
             {
                 DeviceId = d.Id,
                 Enabled = 1,
                 Volume = d.Volume,
-                Mute = d.Mute ? 1 : 0,
+                Mute = (d.Mute || tempMutedBySolo) ? 1 : 0,
                 Balance = d.Balance,
                 SyncDelayMs = d.SyncDelayMs,
                 UseCustomEq = customProf != null ? 1 : 0,
-                CustomEq = customProf != null ? customProf.Eq.ToNative() : WaEqParams.CreateDefault()
+                CustomEq = customProf != null ? customProf.Eq.ToNative() : WaEqParams.CreateDefault(),
+                UseSpatialMatrix = sr is { UseSpatialMatrix: true } ? 1 : 0,
+                HighPassSatellite = sr is { HighPassSatellite: true } ? 1 : 0,
+                MixL = mixL,
+                MixR = mixR,
+                TimbreLowDb = sr?.TimbreLowDb ?? 0f,
+                TimbreHighDb = sr?.TimbreHighDb ?? 0f
             };
         }
 
         return EngineNative.wa_configure_outputs(_handle, slots, slots.Length) != 0;
+    }
+
+    public void SetSurroundRoomConfig(WaSurroundRoomConfig config)
+    {
+        if (_handle == IntPtr.Zero) return;
+        EngineNative.wa_set_surround_room_config(_handle, ref config);
+    }
+
+    public WaSpeakerVbapMatrix[] ComputeVbapMatrices(IReadOnlyList<WaSpeakerLayoutEntry> speakers)
+    {
+        if (speakers.Count == 0) return Array.Empty<WaSpeakerVbapMatrix>();
+        int count = Math.Min(speakers.Count, EngineNative.MaxOutputSlots);
+        var input = new WaSpeakerLayoutEntry[count];
+        for (int i = 0; i < count; i++) input[i] = speakers[i];
+        var output = new WaSpeakerVbapMatrix[count];
+        EngineNative.wa_compute_vbap_matrices(input, count, output);
+        return output;
     }
 
     public void TriggerSyncPulse()

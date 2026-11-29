@@ -87,7 +87,12 @@ OutputWorker::OutputWorker(const WaOutputSlotConfig& cfg, double engineSampleRat
     : deviceId_(cfg.deviceId)
     , inputSampleRate_(static_cast<int32_t>(std::max(8000.0, engineSampleRate)))
     , bufferMs_(std::clamp(bufferMs, 10, 60))
-    , ring_(65536) {
+    , ring_(65536)
+    , spatialScratch_(4096 * 2, 0.0f) {
+    for (int c = 0; c < WA_SPATIAL_CHANNELS; ++c) {
+        mixL_[c].store(0.0f, std::memory_order_relaxed);
+        mixR_[c].store(0.0f, std::memory_order_relaxed);
+    }
     updateConfig(cfg);
 }
 
@@ -118,11 +123,57 @@ void OutputWorker::updateConfig(const WaOutputSlotConfig& cfg) {
     syncDelayMs_.store(dsp::clampf(cfg.syncDelayMs, 0.0f, 500.0f), std::memory_order_relaxed);
     useCustomEq_.store(cfg.useCustomEq != 0, std::memory_order_relaxed);
 
+    for (int c = 0; c < WA_SPATIAL_CHANNELS; ++c) {
+        mixL_[c].store(dsp::clampf(cfg.mixL[c], -2.0f, 2.0f), std::memory_order_relaxed);
+        mixR_[c].store(dsp::clampf(cfg.mixR[c], -2.0f, 2.0f), std::memory_order_relaxed);
+    }
+    useSpatialMatrix_.store(cfg.useSpatialMatrix != 0, std::memory_order_release);
+    highPassSatellite_.store(cfg.highPassSatellite != 0, std::memory_order_relaxed);
+    timbreLowDb_.store(dsp::clampf(cfg.timbreLowDb, -6.0f, 6.0f), std::memory_order_relaxed);
+    timbreHighDb_.store(dsp::clampf(cfg.timbreHighDb, -6.0f, 6.0f), std::memory_order_relaxed);
+    timbreSeq_.fetch_add(1, std::memory_order_release);
+
     {
         std::lock_guard<std::mutex> lock(eqMutex_);
         pendingEq_ = cfg.customEq;
     }
     eqSeq_.fetch_add(1, std::memory_order_release);
+}
+
+void OutputWorker::pushSpatial8Ch(const float* interleaved8Ch, uint32_t numFrames, int32_t captureSampleRate) noexcept {
+    if (captureSampleRate >= 8000 && inputSampleRate_.load(std::memory_order_relaxed) != captureSampleRate) {
+        inputSampleRate_.store(captureSampleRate, std::memory_order_release);
+    }
+    if (!running_.load(std::memory_order_relaxed) || !interleaved8Ch || numFrames == 0) return;
+
+    float mL[WA_SPATIAL_CHANNELS];
+    float mR[WA_SPATIAL_CHANNELS];
+    for (int c = 0; c < WA_SPATIAL_CHANNELS; ++c) {
+        mL[c] = mixL_[c].load(std::memory_order_relaxed);
+        mR[c] = mixR_[c].load(std::memory_order_relaxed);
+    }
+
+    const uint32_t maxChunk = static_cast<uint32_t>(spatialScratch_.size() / 2);
+    if (maxChunk == 0) return;
+
+    uint32_t offset = 0;
+    while (offset < numFrames) {
+        const uint32_t n = std::min(numFrames - offset, maxChunk);
+        const float* src = interleaved8Ch + static_cast<size_t>(offset) * WA_SPATIAL_CHANNELS;
+        float* dst = spatialScratch_.data();
+
+        for (uint32_t i = 0; i < n; ++i) {
+            const float* f = src + static_cast<size_t>(i) * WA_SPATIAL_CHANNELS;
+            float l = f[0] * mL[0] + f[1] * mL[1] + f[2] * mL[2] + f[3] * mL[3]
+                    + f[4] * mL[4] + f[5] * mL[5] + f[6] * mL[6] + f[7] * mL[7];
+            float r = f[0] * mR[0] + f[1] * mR[1] + f[2] * mR[2] + f[3] * mR[3]
+                    + f[4] * mR[4] + f[5] * mR[5] + f[6] * mR[6] + f[7] * mR[7];
+            dst[i * 2] = l;
+            dst[i * 2 + 1] = r;
+        }
+        ring_.write(dst, n);
+        offset += n;
+    }
 }
 
 WaOutputTelemetry OutputWorker::getTelemetry() const noexcept {
@@ -312,6 +363,11 @@ void OutputWorker::workerLoop() {
         customEq_.prepare(outRate);
         uint32_t appliedEqSeq = 0;
 
+        dsp::StereoBiquad satHpf;
+        dsp::StereoBiquad timbreLow;
+        dsp::StereoBiquad timbreHigh;
+        uint32_t appliedTimbreSeq = 0xFFFFFFFFu;
+
         gainSmootherL.prepare(outRate, 12.0, 1.0f);
         gainSmootherR.prepare(outRate, 12.0, 1.0f);
 
@@ -408,6 +464,17 @@ void OutputWorker::workerLoop() {
                 appliedEqSeq = curEqSeq;
             }
 
+            const uint32_t curTimbreSeq = timbreSeq_.load(std::memory_order_acquire);
+            if (curTimbreSeq != appliedTimbreSeq) {
+                const bool hpfOn = highPassSatellite_.load(std::memory_order_relaxed);
+                const float tLow = timbreLowDb_.load(std::memory_order_relaxed);
+                const float tHigh = timbreHighDb_.load(std::memory_order_relaxed);
+                satHpf.setCoeffs(hpfOn ? dsp::makeBiquad(WA_FILTER_HIGH_PASS, outRate, 120.0, 0.0, 0.7071) : dsp::BiquadCoeffs{});
+                timbreLow.setCoeffs(dsp::makeBiquad(WA_FILTER_LOW_SHELF, outRate, 350.0, tLow, 0.7071));
+                timbreHigh.setCoeffs(dsp::makeBiquad(WA_FILTER_HIGH_SHELF, outRate, 3200.0, tHigh, 0.7071));
+                appliedTimbreSeq = curTimbreSeq;
+            }
+
             const bool isCalibMuted = calibrationMute_.load(std::memory_order_acquire);
             const bool isMuted = isCalibMuted || mute_.load(std::memory_order_relaxed);
             const float vol = isMuted ? 0.0f : volume_.load(std::memory_order_relaxed);
@@ -431,6 +498,7 @@ void OutputWorker::workerLoop() {
             }
 
             const bool applyEq = !playingCalibChirp && useCustomEq_.load(std::memory_order_relaxed);
+            const bool applySpatialFilters = !playingCalibChirp && (satHpf.active() || timbreLow.active() || timbreHigh.active());
 
             BYTE* outBuf = nullptr;
             hr = renderClient->GetBuffer(framesAvail, &outBuf);
@@ -442,6 +510,11 @@ void OutputWorker::workerLoop() {
                     double l = scratchStereo[i * 2];
                     double r = scratchStereo[i * 2 + 1];
                     if (applyEq) customEq_.processSample(l, r);
+                    if (applySpatialFilters) {
+                        satHpf.process(l, r);
+                        timbreLow.process(l, r);
+                        timbreHigh.process(l, r);
+                    }
 
                     const float gL = playingCalibChirp ? 1.0f : gainSmootherL.next();
                     const float gR = playingCalibChirp ? 1.0f : gainSmootherR.next();
@@ -466,9 +539,16 @@ void OutputWorker::workerLoop() {
                     double l = scratchStereo[i * 2];
                     double r = scratchStereo[i * 2 + 1];
                     if (applyEq) customEq_.processSample(l, r);
+                    if (applySpatialFilters) {
+                        satHpf.process(l, r);
+                        timbreLow.process(l, r);
+                        timbreHigh.process(l, r);
+                    }
 
-                    const float fl = dsp::clampf(static_cast<float>(l) * gainSmootherL.next(), -1.0f, 1.0f);
-                    const float fr = dsp::clampf(static_cast<float>(r) * gainSmootherR.next(), -1.0f, 1.0f);
+                    const float gL = playingCalibChirp ? 1.0f : gainSmootherL.next();
+                    const float gR = playingCalibChirp ? 1.0f : gainSmootherR.next();
+                    const float fl = dsp::clampf(static_cast<float>(l) * gL, -1.0f, 1.0f);
+                    const float fr = dsp::clampf(static_cast<float>(r) * gR, -1.0f, 1.0f);
 
                     auto toS16 = [](float x) noexcept {
                         return static_cast<int16_t>(std::lround(dsp::clampf(x, -1.0f, 1.0f) * 32767.0f));

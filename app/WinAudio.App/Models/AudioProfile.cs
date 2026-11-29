@@ -285,6 +285,7 @@ public sealed class AppConfig
     public List<AppProfileRule> AppRules { get; set; } = new();
     public List<DeviceProfileMapping> DeviceMappings { get; set; } = new();
     public List<SavedOutputSlot> OutputSlots { get; set; } = new();
+    public SurroundRoomSettings SurroundRoom { get; set; } = new();
 
     public static List<HotkeyBinding> CreateDefaultHotkeys() => new()
     {

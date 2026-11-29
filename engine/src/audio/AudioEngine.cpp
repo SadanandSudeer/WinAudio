@@ -288,6 +288,10 @@ void AudioEngine::setTestTone(bool enabled, float freqHz, float gainDb) noexcept
     captureWorker_.setTestTone(enabled, freqHz, gainDb);
 }
 
+void AudioEngine::setSurroundRoomConfig(const WaSurroundRoomConfig& cfg) noexcept {
+    captureWorker_.setSurroundRoomConfig(cfg);
+}
+
 namespace {
 
 void playDirectChirpOnEndpoint(const std::wstring& deviceId) {
@@ -428,6 +432,9 @@ int32_t AudioEngine::runMicCalibration(const std::vector<std::wstring>& deviceId
             outResults[i].measuredLevelDb = analysis.rmsDb;
             outResults[i].confidence = analysis.confidence;
             outResults[i].succeeded = analysis.detected ? 1 : 0;
+            outResults[i].lowBandDb = analysis.lowBandDb;
+            outResults[i].midBandDb = analysis.midBandDb;
+            outResults[i].highBandDb = analysis.highBandDb;
         }
     }
 
@@ -457,6 +464,8 @@ void AudioEngine::getTelemetry(WaTelemetry* outTelemetry, bool includeSpectrum) 
     outTelemetry->outputRmsDbR = m.outputRmsDbR;
     outTelemetry->limiterGrDb = m.limiterGrDb;
     outTelemetry->loudnessGainDb = m.loudnessGainDb;
+    outTelemetry->orbitAngleDeg = captureWorker_.orbitAngleDeg();
+    captureWorker_.getSpatialChannelMetersDb(outTelemetry->spatialChannelDb);
 
     if (includeSpectrum) {
         dspChain_.computeSpectrum(outTelemetry->spectrumDb);

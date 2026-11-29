@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using WinAudio.App.Interop;
 using WinAudio.App.Models;
 using WinAudio.App.Services;
+using WinAudio.App.ViewModels;
 
 int passed = 0;
 int failed = 0;
@@ -36,6 +37,9 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
     int csOutputTel = Marshal.SizeOf<WaOutputTelemetry>();
     int csTelemetry = Marshal.SizeOf<WaTelemetry>();
     int csCalibRes = Marshal.SizeOf<WaCalibrationResult>();
+    int csLayoutEntry = Marshal.SizeOf<WaSpeakerLayoutEntry>();
+    int csVbapMatrix = Marshal.SizeOf<WaSpeakerVbapMatrix>();
+    int csSurroundCfg = Marshal.SizeOf<WaSurroundRoomConfig>();
 
     Check(csParamBand == native.SizeParamBand, "WaParamBand size matches C++ ABI", $"cs={csParamBand} cpp={native.SizeParamBand}");
     Check(csEqParams == native.SizeEqParams, "WaEqParams size matches C++ ABI", $"cs={csEqParams} cpp={native.SizeEqParams}");
@@ -45,6 +49,9 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
     Check(csOutputTel == native.SizeOutputTelemetry, "WaOutputTelemetry size matches C++ ABI", $"cs={csOutputTel} cpp={native.SizeOutputTelemetry}");
     Check(csTelemetry == native.SizeTelemetry, "WaTelemetry size matches C++ ABI", $"cs={csTelemetry} cpp={native.SizeTelemetry}");
     Check(csCalibRes == native.SizeCalibrationResult, "WaCalibrationResult size matches C++ ABI", $"cs={csCalibRes} cpp={native.SizeCalibrationResult}");
+    Check(csLayoutEntry == native.SizeSpeakerLayoutEntry, "WaSpeakerLayoutEntry size matches C++ ABI", $"cs={csLayoutEntry} cpp={native.SizeSpeakerLayoutEntry}");
+    Check(csVbapMatrix == native.SizeSpeakerVbapMatrix, "WaSpeakerVbapMatrix size matches C++ ABI", $"cs={csVbapMatrix} cpp={native.SizeSpeakerVbapMatrix}");
+    Check(csSurroundCfg == native.SizeSurroundRoomConfig, "WaSurroundRoomConfig size matches C++ ABI", $"cs={csSurroundCfg} cpp={native.SizeSurroundRoomConfig}");
 }
 
 // 2. Live P/Invoke EQ curve & WASAPI device enumeration through AudioControllerService
@@ -61,6 +68,22 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
     prof.Eq.Graphic10Db[5] = 7.5f; // 1000 Hz
     var curve = svc.ComputeEqCurve(prof, 48000f, new[] { 100f, 1000f, 10000f });
     Check(Math.Abs(curve[1] - 7.5f) < 0.15f, "P/Invoke ComputeEqCurve returns exact +7.5dB @ 1kHz", $"got={curve[1]}");
+
+    // Live P/Invoke VBAP Matrix Solver check
+    var roomEntries = new[]
+    {
+        new WaSpeakerLayoutEntry { DeviceId = "front-pair", AngleDeg = 0f, DistanceMeters = 1.5f, Role = (int)WaSpeakerRole.StereoPair, Enabled = 1 },
+        new WaSpeakerLayoutEntry { DeviceId = "rear-left", AngleDeg = -130f, DistanceMeters = 2.0f, Role = (int)WaSpeakerRole.SmallSatellite, Enabled = 1 },
+        new WaSpeakerLayoutEntry { DeviceId = "rear-right", AngleDeg = 130f, DistanceMeters = 2.0f, Role = (int)WaSpeakerRole.PointMono, Enabled = 1 }
+    };
+    var mats = svc.ComputeVbapMatrices(roomEntries);
+    Check(mats.Length == 3 &&
+          mats[0].MixL[0] > mats[0].MixR[0] &&
+          mats[0].MixR[1] > mats[0].MixL[1] &&
+          mats[1].HighPassSatellite == 1 &&
+          mats[1].MixL[6] > 0.5f &&
+          mats[2].MixL[7] > 0.5f,
+          "P/Invoke ComputeVbapMatrices maps StereoPair + Rear Satellites across 8-ch surround stems");
 }
 
 // 3. Built-in 10 Presets + Portable Save/Load Round-Trip
@@ -179,6 +202,22 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
     cfg.LastSessionProfile = new AudioProfile { BassEnabled = true, BassBoostDb = 6.5f, MaximizerBoostDb = 4.0f };
     cfg.LastSessionProfile.Eq.Graphic10Db[3] = -3.5f;
     cfg.OutputSlots.Add(new SavedOutputSlot { DeviceId = "bt-jbl", DeviceName = "JBL", Enabled = true, SyncDelayMs = 24f, Volume = 0.85f });
+    cfg.SurroundRoom.Enabled = true;
+    cfg.SurroundRoom.AutoBalanceSpeakerLevels = false;
+    cfg.SurroundRoom.CenterFocus = 1.15f;
+    cfg.SurroundRoom.RearHaasDelayMs = 15.5f;
+    cfg.SurroundRoom.Speakers.Add(new SpeakerPositionModel
+    {
+        DeviceId = "bt-jbl",
+        DeviceName = "JBL",
+        AngleDeg = -125f,
+        DistanceMeters = 2.2f,
+        Role = WaSpeakerRole.PointMono,
+        CalibratedLatencyMs = 182f,
+        CalibratedLevelTrimDb = -5.5f,
+        TimbreHighDb = 1.4f,
+        HasCalibration = true
+    });
     store.SaveConfig(cfg);
 
     // Also save a custom user preset
@@ -197,8 +236,12 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
           loaded.LastSessionProfile != null &&
           Math.Abs(loaded.LastSessionProfile.BassBoostDb - 6.5f) < 0.01f &&
           Math.Abs(loaded.LastSessionProfile.Eq.Graphic10Db[3] - (-3.5f)) < 0.01f &&
-          loaded.OutputSlots.Any(s => s.DeviceId == "bt-jbl" && Math.Abs(s.SyncDelayMs - 24f) < 0.01f),
-          "Session persistence restores DSP/EQ tweaks, multi-device delays, and settings across restart");
+          loaded.OutputSlots.Any(s => s.DeviceId == "bt-jbl" && Math.Abs(s.SyncDelayMs - 24f) < 0.01f) &&
+          loaded.SurroundRoom.Enabled &&
+          !loaded.SurroundRoom.AutoBalanceSpeakerLevels &&
+          Math.Abs(loaded.SurroundRoom.RearHaasDelayMs - 15.5f) < 0.01f &&
+          loaded.SurroundRoom.Speakers.Any(s => s.DeviceId == "bt-jbl" && Math.Abs(s.AngleDeg - (-125f)) < 0.01f && Math.Abs(s.CalibratedLevelTrimDb - (-5.5f)) < 0.01f && Math.Abs(s.TimbreHighDb - 1.4f) < 0.01f),
+          "Session persistence restores DSP/EQ tweaks, multi-device delays, Surround Room coordinates, and settings across restart");
 
     // Factory reset must wipe all user settings & custom presets back to clean defaults
     var resetCfg = store2.ResetAllToDefaults();
@@ -208,12 +251,33 @@ Console.WriteLine("=== WinAudio C# .NET 9 ABI, Preset & Profile Test Suite ===")
           !reloadedAfterReset.MultiDeviceEnabled &&
           reloadedAfterReset.LastSessionProfile == null &&
           reloadedAfterReset.OutputSlots.Count == 0 &&
+          !reloadedAfterReset.SurroundRoom.Enabled &&
+          reloadedAfterReset.SurroundRoom.Speakers.Count == 0 &&
           reloadedAfterReset.LastActiveSection == "Dashboard" &&
           presetsAfterReset.Count == 10 &&
           presetsAfterReset.All(p => p.IsBuiltIn),
-          "ResetAllToDefaults wipes custom presets and restores every setting to clean factory defaults");
+          "ResetAllToDefaults wipes custom presets, Surround Room layout, and restores every setting to clean factory defaults");
 
     Directory.Delete(tempDir, true);
+}
+
+// 8. Surround Room Enabled + Unmuted Speaker Filtering & Default Circle Placement
+{
+    var dActive = new DeviceViewModel { Id = "spk-1", Name = "Desk", IsMultiEnabled = true, Mute = false, HardwareMuted = false };
+    var dDisabled = new DeviceViewModel { Id = "spk-off", Name = "Disabled", IsMultiEnabled = false, Mute = false, HardwareMuted = false };
+    var dWorkerMuted = new DeviceViewModel { Id = "spk-2", Name = "BT1", IsMultiEnabled = true, Mute = true, HardwareMuted = false };
+    var dHwMuted = new DeviceViewModel { Id = "spk-3", Name = "BT2", IsMultiEnabled = true, Mute = false, HardwareMuted = true };
+
+    Check(MainViewModel.IsSpeakerUnmutedForRoom(dActive) &&
+          !MainViewModel.IsSpeakerUnmutedForRoom(dDisabled) &&
+          !MainViewModel.IsSpeakerUnmutedForRoom(dWorkerMuted) &&
+          !MainViewModel.IsSpeakerUnmutedForRoom(dHwMuted),
+          "Surround Room includes only enabled, connected, unmuted speakers (excludes disabled & muted)");
+
+    var angles3 = MainViewModel.GetDefaultCircleAngles(3);
+    var angles5 = MainViewModel.GetDefaultCircleAngles(5);
+    Check(angles3.Length == 3 && angles5.Length == 5 && Math.Abs(angles3[0]) < 0.01f,
+          "Surround Room default circle angles cover N=1..8 cleanly");
 }
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed");

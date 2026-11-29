@@ -16,12 +16,13 @@
 extern "C" {
 #endif
 
-#define WA_ABI_VERSION          1
+#define WA_ABI_VERSION          2
 #define WA_MAX_GRAPHIC_BANDS    31
 #define WA_MAX_PARAM_BANDS      12
 #define WA_MAX_OUTPUT_SLOTS     8
 #define WA_MAX_DEVICES          64
 #define WA_SPECTRUM_BINS        64
+#define WA_SPATIAL_CHANNELS     8
 #define WA_DEVICE_ID_LEN        128
 #define WA_DEVICE_NAME_LEN      160
 
@@ -75,6 +76,21 @@ typedef enum WaOutputState : int32_t {
     WA_OUTPUT_RECONNECTING = 2,
     WA_OUTPUT_ERROR = 3
 } WaOutputState;
+
+// N-Speaker Surround Room Role
+typedef enum WaSpeakerRole : int32_t {
+    WA_ROLE_POINT_MONO = 0,       // Single speaker (e.g., Echo, portable BT) at angle theta
+    WA_ROLE_STEREO_PAIR = 1,      // Stereo pair / soundbar / desktop L+R (theta - 25 deg, theta + 25 deg)
+    WA_ROLE_SUBWOOFER_LFE = 2,    // Dedicated LFE / bass subwoofer (< 120 Hz)
+    WA_ROLE_SMALL_SATELLITE = 3   // Small satellite (high-passed > 120 Hz, no LFE)
+} WaSpeakerRole;
+
+// Surround Upmix Mode
+typedef enum WaUpmixMode : int32_t {
+    WA_UPMIX_AUTO = 0,            // Discrete 5.1/7.1 if available, else active coherence stereo upmix
+    WA_UPMIX_FORCE_STEREO = 1,    // Always upmix from stereo
+    WA_UPMIX_DISCRETE_ONLY = 2    // Only map discrete surround channels (no stereo upmix)
+} WaUpmixMode;
 
 #pragma pack(push, 8)
 
@@ -162,7 +178,42 @@ typedef struct WaOutputSlotConfig {
     float syncDelayMs;          // 0.0 .. 500.0 ms (for Wired + Bluetooth alignment)
     int32_t useCustomEq;        // 1 = apply per-device EQ override instead of flat post-master
     WaEqParams customEq;        // Optional per-device EQ trim
+
+    // N-Speaker Surround Room spatial routing & timbre match
+    int32_t useSpatialMatrix;                  // 1 = route from 8-ch surround bus via mixL/mixR
+    int32_t highPassSatellite;                 // 1 = 120 Hz HPF for small satellite speakers
+    float mixL[WA_SPATIAL_CHANNELS];           // [FL, FR, FC, LFE, SL, SR, BL, BR] -> Left driver
+    float mixR[WA_SPATIAL_CHANNELS];           // [FL, FR, FC, LFE, SL, SR, BL, BR] -> Right driver
+    float timbreLowDb;                         // Optional calibrated low-shelf trim (-4 .. +4 dB)
+    float timbreHighDb;                        // Optional calibrated high-shelf trim (-4 .. +4 dB)
 } WaOutputSlotConfig;
+
+typedef struct WaSpeakerLayoutEntry {
+    wchar_t deviceId[WA_DEVICE_ID_LEN];
+    float angleDeg;             // -180 .. +180 (0 = Front, -90 = Left, +90 = Right, 180 = Rear)
+    float distanceMeters;       // 0.3 .. 5.0 m from Mic/Listener
+    int32_t role;               // WaSpeakerRole
+    int32_t enabled;            // 1 = unmuted & participating in surround room
+} WaSpeakerLayoutEntry;
+
+typedef struct WaSpeakerVbapMatrix {
+    wchar_t deviceId[WA_DEVICE_ID_LEN];
+    float mixL[WA_SPATIAL_CHANNELS];
+    float mixR[WA_SPATIAL_CHANNELS];
+    int32_t highPassSatellite;
+    int32_t reserved;
+} WaSpeakerVbapMatrix;
+
+typedef struct WaSurroundRoomConfig {
+    int32_t enabled;            // 1 = activate 8-channel spatial bus & N-speaker panning
+    int32_t upmixMode;          // WaUpmixMode
+    float centerFocus;          // 0.0 .. 1.5 (default 0.85)
+    float surroundWidth;        // 0.0 .. 1.5 (default 0.90)
+    float rearHaasDelayMs;      // 0.0 .. 25.0 ms (default 12.0 ms)
+    float lfeCrossoverHz;       // 60.0 .. 160.0 Hz (default 100.0 Hz)
+    int32_t orbitTestEnabled;   // 1 = play 360-degree rotating acoustic orbit test
+    int32_t reserved;
+} WaSurroundRoomConfig;
 
 typedef struct WaOutputTelemetry {
     wchar_t deviceId[WA_DEVICE_ID_LEN];
@@ -197,7 +248,9 @@ typedef struct WaTelemetry {
     float cpuLoadPercent;       // Estimated DSP CPU usage %
 
     int32_t activeOutputCount;
-    float spectrumDb[WA_SPECTRUM_BINS]; // 64 log-spaced FFT magnitudes (-90 .. 0 dB)
+    float orbitAngleDeg;                            // Live 360-deg orbit angle (-180..+180) during Orbit Test
+    float spatialChannelDb[WA_SPATIAL_CHANNELS];    // Live 8-ch surround meters [FL,FR,FC,LFE,SL,SR,BL,BR]
+    float spectrumDb[WA_SPECTRUM_BINS];             // 64 log-spaced FFT magnitudes (-90 .. 0 dB)
     WaOutputTelemetry outputs[WA_MAX_OUTPUT_SLOTS];
 } WaTelemetry;
 
@@ -209,6 +262,12 @@ typedef struct WaCalibrationResult {
     float recommendedVolume;     // Volume trim (0.35 .. 1.35) to match perceived loudness
     float confidence;            // 0.0 .. 1.0 matched-filter SNR confidence
     int32_t succeeded;           // 1 if clearly heard by mic, 0 if below noise floor
+    float lowBandDb;             // 450 - 900 Hz acoustic energy (dBFS)
+    float midBandDb;             // 900 - 2000 Hz acoustic energy (dBFS)
+    float highBandDb;            // 2000 - 3800 Hz acoustic energy (dBFS)
+    float recommendedLowTrimDb;  // Gentle timbre-match low-shelf trim (-4 .. +4 dB)
+    float recommendedHighTrimDb; // Gentle timbre-match high-shelf trim (-4 .. +4 dB)
+    int32_t reserved;
 } WaCalibrationResult;
 
 typedef struct WaAbiSizes {
@@ -221,6 +280,9 @@ typedef struct WaAbiSizes {
     int32_t sizeOutputTelemetry;
     int32_t sizeTelemetry;
     int32_t sizeCalibrationResult;
+    int32_t sizeSpeakerLayoutEntry;
+    int32_t sizeSpeakerVbapMatrix;
+    int32_t sizeSurroundRoomConfig;
 } WaAbiSizes;
 
 #pragma pack(pop)
@@ -256,11 +318,13 @@ WA_API int32_t wa_get_endpoint_volume(WaEngineHandle handle, const wchar_t* devi
 WA_API int32_t wa_set_endpoint_volume(WaEngineHandle handle, const wchar_t* deviceId, float volume01, int32_t muted, float balance);
 WA_API int32_t wa_configure_outputs(WaEngineHandle handle, const WaOutputSlotConfig* slots, int32_t count);
 
-// Sync pulse, acoustic mic calibration & test tone helpers
+// Sync pulse, acoustic mic calibration, N-speaker surround room & test tone helpers
 WA_API void wa_trigger_sync_pulse(WaEngineHandle handle);
 WA_API void wa_set_test_tone(WaEngineHandle handle, int32_t enabled, float freqHz, float gainDb);
 WA_API int32_t wa_get_microphone_info(WaEngineHandle handle, wchar_t* outMicName, int32_t maxNameLen);
 WA_API int32_t wa_run_mic_calibration(WaEngineHandle handle, const wchar_t* const* deviceIds, int32_t deviceCount, WaCalibrationResult* outResults);
+WA_API void wa_set_surround_room_config(WaEngineHandle handle, const WaSurroundRoomConfig* config);
+WA_API void wa_compute_vbap_matrices(const WaSpeakerLayoutEntry* speakers, int32_t speakerCount, WaSpeakerVbapMatrix* outMatrices);
 
 // Telemetry (lazy FFT runs only when includeSpectrum == 1) & device hot-plug notification
 WA_API void wa_get_telemetry(WaEngineHandle handle, WaTelemetry* outTelemetry, int32_t includeSpectrum);

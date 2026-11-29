@@ -53,6 +53,21 @@ public enum WaOutputState : int
     Error = 3
 }
 
+public enum WaSpeakerRole : int
+{
+    PointMono = 0,
+    StereoPair = 1,
+    SubwooferLfe = 2,
+    SmallSatellite = 3
+}
+
+public enum WaUpmixMode : int
+{
+    Auto = 0,
+    ForceStereo = 1,
+    DiscreteOnly = 2
+}
+
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
 public struct WaParamBand
 {
@@ -177,6 +192,60 @@ public struct WaOutputSlotConfig
     public float SyncDelayMs;
     public int UseCustomEq;
     public WaEqParams CustomEq;
+
+    // N-Speaker Surround Room spatial routing & timbre match
+    public int UseSpatialMatrix;
+    public int HighPassSatellite;
+
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpatialChannels)]
+    public float[] MixL;
+
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpatialChannels)]
+    public float[] MixR;
+
+    public float TimbreLowDb;
+    public float TimbreHighDb;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Unicode)]
+public struct WaSpeakerLayoutEntry
+{
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = EngineNative.DeviceIdLen)]
+    public string DeviceId;
+
+    public float AngleDeg;
+    public float DistanceMeters;
+    public int Role;
+    public int Enabled;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Unicode)]
+public struct WaSpeakerVbapMatrix
+{
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = EngineNative.DeviceIdLen)]
+    public string DeviceId;
+
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpatialChannels)]
+    public float[] MixL;
+
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpatialChannels)]
+    public float[] MixR;
+
+    public int HighPassSatellite;
+    public int Reserved;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+public struct WaSurroundRoomConfig
+{
+    public int Enabled;
+    public int UpmixMode;
+    public float CenterFocus;
+    public float SurroundWidth;
+    public float RearHaasDelayMs;
+    public float LfeCrossoverHz;
+    public int OrbitTestEnabled;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Unicode)]
@@ -218,6 +287,10 @@ public struct WaTelemetry
     public float CpuLoadPercent;
 
     public int ActiveOutputCount;
+    public float OrbitAngleDeg;
+
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpatialChannels)]
+    public float[] SpatialChannelDb;
 
     [MarshalAs(UnmanagedType.ByValArray, SizeConst = EngineNative.SpectrumBins)]
     public float[] SpectrumDb;
@@ -238,6 +311,12 @@ public struct WaCalibrationResult
     public float RecommendedVolume;
     public float Confidence;
     public int Succeeded;
+    public float LowBandDb;
+    public float MidBandDb;
+    public float HighBandDb;
+    public float RecommendedLowTrimDb;
+    public float RecommendedHighTrimDb;
+    public int Reserved;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -252,6 +331,9 @@ public struct WaAbiSizes
     public int SizeOutputTelemetry;
     public int SizeTelemetry;
     public int SizeCalibrationResult;
+    public int SizeSpeakerLayoutEntry;
+    public int SizeSpeakerVbapMatrix;
+    public int SizeSurroundRoomConfig;
 }
 
 [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -260,12 +342,13 @@ public delegate void WaDeviceChangeCallback(IntPtr userContext);
 public static class EngineNative
 {
     public const string DllName = "WinAudioEngine.dll";
-    public const int AbiVersion = 1;
+    public const int AbiVersion = 2;
     public const int MaxGraphicBands = 31;
     public const int MaxParamBands = 12;
     public const int MaxOutputSlots = 8;
     public const int MaxDevices = 64;
     public const int SpectrumBins = 64;
+    public const int SpatialChannels = 8;
     public const int DeviceIdLen = 128;
     public const int DeviceNameLen = 160;
 
@@ -325,6 +408,12 @@ public static class EngineNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     public static extern int wa_run_mic_calibration(IntPtr handle, [In] string[] deviceIds, int deviceCount, [Out] WaCalibrationResult[] outResults);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void wa_set_surround_room_config(IntPtr handle, ref WaSurroundRoomConfig config);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void wa_compute_vbap_matrices([In] WaSpeakerLayoutEntry[] speakers, int speakerCount, [Out] WaSpeakerVbapMatrix[] outMatrices);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void wa_get_telemetry(IntPtr handle, out WaTelemetry outTelemetry, int includeSpectrum);

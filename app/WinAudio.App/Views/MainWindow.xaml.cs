@@ -25,6 +25,7 @@ public partial class MainWindow : Window
 
         Loaded += OnLoaded;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        Deactivated += (_, _) => _vm.EndSpeakerSolo();
 
         // Wire interactive EQ canvases (both Dashboard preview & full Equalizer workspace)
         _vm.RegisterCurveFrequencies(MainEqCanvas.CurveFrequencies);
@@ -47,10 +48,30 @@ public partial class MainWindow : Window
             MainEqCanvas.UpdateSpectrumOnly(spec);
         };
 
+        // Wire interactive N-Speaker Surround Room radar canvas
+        SurroundCanvas.SetSpeakers(_vm.SurroundRoomSpeakers);
+        SurroundCanvas.SpeakerSelected += spk => _vm.SelectedSurroundSpeaker = spk;
+        SurroundCanvas.SpeakerMoved += _vm.HandleRoomSpeakerDrag;
+        SurroundCanvas.DragCompleted += _vm.HandleRoomSpeakerDragCompleted;
+        SurroundCanvas.SpeakerSoloStarted += _vm.StartSpeakerSolo;
+        SurroundCanvas.SpeakerSoloEnded += _vm.EndSpeakerSolo;
+
+        _vm.SurroundSpeakersChanged += () =>
+        {
+            Dispatcher.BeginInvoke(() => SurroundCanvas.SetSpeakers(_vm.SurroundRoomSpeakers));
+        };
+
+        _vm.SurroundTelemetryUpdated += (spatialDb, orbitDeg, orbitOn, srOn, hasMic) =>
+        {
+            SurroundCanvas.UpdateLiveTelemetry(spatialDb, orbitDeg, orbitOn, srOn, hasMic);
+        };
+
         _vm.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainViewModel.ActiveProfileName) || string.IsNullOrEmpty(e.PropertyName))
                 Dispatcher.BeginInvoke(SyncTopPreset);
+            if (e.PropertyName == nameof(MainViewModel.SoloSpeakerDeviceId))
+                Dispatcher.BeginInvoke(() => SurroundCanvas.SetSoloDeviceId(_vm.SoloSpeakerDeviceId));
         };
     }
 
@@ -70,6 +91,7 @@ public partial class MainWindow : Window
         {
             case "Equalizer": NavEq.IsChecked = true; break;
             case "Spatial": NavSpatial.IsChecked = true; break;
+            case "SurroundRoom": NavSurroundRoom.IsChecked = true; break;
             case "Outputs": NavOutputs.IsChecked = true; break;
             case "Profiles": NavProfiles.IsChecked = true; break;
             case "Settings": NavSettings.IsChecked = true; break;
@@ -101,11 +123,21 @@ public partial class MainWindow : Window
         PanelDashboard.Visibility = tag == "Dashboard" ? Visibility.Visible : Visibility.Collapsed;
         PanelEqualizer.Visibility = tag == "Equalizer" ? Visibility.Visible : Visibility.Collapsed;
         PanelSpatial.Visibility = tag == "Spatial" ? Visibility.Visible : Visibility.Collapsed;
+        PanelSurroundRoom.Visibility = tag == "SurroundRoom" ? Visibility.Visible : Visibility.Collapsed;
         PanelOutputs.Visibility = tag == "Outputs" ? Visibility.Visible : Visibility.Collapsed;
         PanelProfiles.Visibility = tag == "Profiles" ? Visibility.Visible : Visibility.Collapsed;
         PanelSettings.Visibility = tag == "Settings" ? Visibility.Visible : Visibility.Collapsed;
 
         if (tag == "Profiles") _vm.RefreshRunningApps();
+        if (tag == "SurroundRoom")
+        {
+            _vm.RefreshSurroundRoomState();
+            SurroundCanvas.SetSpeakers(_vm.SurroundRoomSpeakers);
+        }
+        else
+        {
+            _vm.EndSpeakerSolo();
+        }
         if (tag is "Dashboard" or "Equalizer") _vm.RequestCurveRedraw();
         if (IsLoaded) _vm.ActiveSection = tag;
     }
@@ -140,6 +172,31 @@ public partial class MainWindow : Window
             _vm.StepMasterVolume(delta);
     }
     private async void OnRunMicCalibrationClick(object sender, RoutedEventArgs e) => await _vm.RunAutoCalibrationAsync();
+    private async void OnRunSurroundRoomCalibrationClick(object sender, RoutedEventArgs e) => await _vm.RunSurroundRoomCalibrationAsync();
+    private void OnApplyRoomPresetClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button btn && btn.Tag is string key)
+            _vm.ApplyRoomLayoutPreset(key);
+    }
+    private void OnRefreshSurroundRoomClick(object sender, RoutedEventArgs e)
+    {
+        _vm.EndSpeakerSolo();
+        _vm.RefreshDevices();
+        SurroundCanvas.SetSpeakers(_vm.SurroundRoomSpeakers);
+    }
+    private void OnRoomSpeakerRowDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is SurroundSpeakerViewModel spk)
+        {
+            _vm.SelectedSurroundSpeaker = spk;
+            _vm.StartSpeakerSolo(spk);
+        }
+    }
+    private void OnRoomSpeakerRowUp(object sender, MouseButtonEventArgs e) => _vm.EndSpeakerSolo();
+    private void OnRoomSpeakerRowLeave(object sender, MouseEventArgs e)
+    {
+        if (e.LeftButton == MouseButtonState.Pressed) _vm.EndSpeakerSolo();
+    }
     private void OnRefreshDevicesClick(object sender, RoutedEventArgs e) => _vm.RefreshDevices();
     private void OnOpenVbCableClick(object sender, RoutedEventArgs e) => StartupService.OpenVbCableDownloadPage();
     private void OnRestartEngineClick(object sender, RoutedEventArgs e) => _vm.RestartEngine();

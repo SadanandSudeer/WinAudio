@@ -2,6 +2,7 @@
 
 #include "WinAudioABI.h"
 #include "dsp/MasterDspChain.h"
+#include "dsp/SurroundUpmixer.h"
 #include "OutputWorker.h"
 #include <atomic>
 #include <memory>
@@ -31,6 +32,9 @@ public:
 
     void triggerSyncPulse() noexcept;
     void setTestTone(bool enabled, float freqHz, float gainDb) noexcept;
+    void setSurroundRoomConfig(const WaSurroundRoomConfig& cfg) noexcept { upmixer_.setConfig(cfg); }
+    void getSpatialChannelMetersDb(float out8ChDb[WA_SPATIAL_CHANNELS]) const noexcept { upmixer_.getChannelMetersDb(out8ChDb); }
+    float orbitAngleDeg() const noexcept { return upmixer_.currentOrbitAngleDeg(); }
 
     int32_t sampleRate() const noexcept { return sampleRate_.load(std::memory_order_relaxed); }
     float cpuLoadPercent() const noexcept { return cpuLoadPercent_.load(std::memory_order_relaxed); }
@@ -41,6 +45,7 @@ private:
     void injectTestAndPulse(float* interleavedStereo, int numFrames, double sampleRate) noexcept;
 
     dsp::MasterDspChain& dsp_;
+    dsp::SurroundUpmixer upmixer_;
 
     std::wstring endpointId_;
     bool isLoopback_ = true;

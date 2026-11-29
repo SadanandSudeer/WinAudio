@@ -3,6 +3,7 @@
 #include "audio/PolicyConfig.h"
 #include "audio/AcousticCalibrator.h"
 #include "dsp/MasterDspChain.h"
+#include "dsp/VbapSpatializer.h"
 #include <algorithm>
 #include <cstring>
 
@@ -22,6 +23,9 @@ WA_API void wa_get_abi_sizes(WaAbiSizes* outSizes) {
     outSizes->sizeOutputTelemetry = static_cast<int32_t>(sizeof(WaOutputTelemetry));
     outSizes->sizeTelemetry = static_cast<int32_t>(sizeof(WaTelemetry));
     outSizes->sizeCalibrationResult = static_cast<int32_t>(sizeof(WaCalibrationResult));
+    outSizes->sizeSpeakerLayoutEntry = static_cast<int32_t>(sizeof(WaSpeakerLayoutEntry));
+    outSizes->sizeSpeakerVbapMatrix = static_cast<int32_t>(sizeof(WaSpeakerVbapMatrix));
+    outSizes->sizeSurroundRoomConfig = static_cast<int32_t>(sizeof(WaSurroundRoomConfig));
 }
 
 WA_API void wa_init_default_dsp_params(WaDspParams* outParams) {
@@ -144,6 +148,15 @@ WA_API int32_t wa_run_mic_calibration(WaEngineHandle handle, const wchar_t* cons
         outResults[i] = res[i];
     }
     return n;
+}
+
+WA_API void wa_set_surround_room_config(WaEngineHandle handle, const WaSurroundRoomConfig* config) {
+    if (!handle || !config) return;
+    static_cast<AudioEngine*>(handle)->setSurroundRoomConfig(*config);
+}
+
+WA_API void wa_compute_vbap_matrices(const WaSpeakerLayoutEntry* speakers, int32_t speakerCount, WaSpeakerVbapMatrix* outMatrices) {
+    winaudio::dsp::VbapSpatializer::computeMatrices(speakers, speakerCount, outMatrices);
 }
 
 WA_API void wa_get_telemetry(WaEngineHandle handle, WaTelemetry* outTelemetry, int32_t includeSpectrum) {
